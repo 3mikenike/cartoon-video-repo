@@ -1,0 +1,1223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>How We Became Human</title>
+<link href="https://fonts.googleapis.com/css2?family=Patrick+Hand&display=swap" rel="stylesheet">
+<style>
+  html,body{margin:0;height:100%;background:#000;color:#FFF3D1;font-family:'Patrick Hand','Comic Sans MS',cursive}
+  body{display:flex;flex-direction:column}
+  #wrap{flex:1;min-height:0;display:flex;align-items:center;justify-content:center}
+  canvas{max-width:100%;max-height:100%;width:100%;height:100%;object-fit:contain;display:block}
+  #bar{display:flex;gap:14px;align-items:center;justify-content:center;padding:10px;flex-wrap:wrap}
+  button{font:22px 'Patrick Hand','Comic Sans MS',cursive;background:#FFF3D1;color:#111;border:3px solid #111;border-radius:14px 10px 16px 9px;padding:6px 22px;box-shadow:0 0 0 2px #FFF3D1;cursor:pointer}
+  button:disabled{opacity:.4;cursor:default}
+  #load{width:260px;height:16px;border:2px solid #FFF3D1;border-radius:10px;overflow:hidden}
+  #fill{height:100%;width:0;background:#D9662A;transition:width .3s}
+  #status{font-size:19px;min-width:220px}
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="c" width="1920" height="1080"></canvas></div>
+<div id="bar">
+  <button id="play" disabled>▶ Play</button>
+  <button id="restart" disabled>↺ Restart</button>
+  <button id="dl" disabled>⬇ Download Video</button>
+  <div id="load"><div id="fill"></div></div>
+  <div id="status">Loading the narrator…</div>
+</div>
+
+<script type="module">
+/* ================= basics ================= */
+const cv = document.getElementById('c');
+const ctx = cv.getContext('2d');
+let g = ctx;                       // current drawing target
+const W = 1920, H = 1080, TAU = Math.PI * 2, INK = '#111111';
+const SKIN = '#E8A013', SKIN_FAR = '#C9860F', HAIR = '#D9662A', HAIR_FAR = '#B5511F', CREAM = '#FFF3D1';
+const clamp = (v, a = 0, b = 1) => Math.min(b, Math.max(a, v));
+const lerp = (a, b, t) => a + (b - a) * t;
+const ease = t => { t = clamp(t); return t * t * (3 - 2 * t); };
+const prog = (t, a, b) => clamp((t - a) / (b - a));
+const backOut = t => { t = clamp(t) - 1; return 1 + t * t * (2.7 * t + 1.7); };
+const V = (x, y) => ({ x, y });
+const add = (a, b, k = 1) => V(a.x + b.x * k, a.y + b.y * k);
+const mix = (a, b, t) => V(lerp(a.x, b.x, t), lerp(a.y, b.y, t));
+const unit = (x, y) => { const l = Math.hypot(x, y) || 1; return V(x / l, y / l); };
+const rotV = (x, y, a) => V(x * Math.cos(a) - y * Math.sin(a), x * Math.sin(a) + y * Math.cos(a));
+const DEG = Math.PI / 180;
+
+/* ================= Bezier paths ================= */
+const cache = new Map();
+function P(d) {                    // absolute M L C Q Z -> command list
+  if (typeof d !== 'string') return d;
+  let out = cache.get(d);
+  if (out) return out;
+  out = [];
+  const tk = d.match(/[MLCQZ]|-?\d*\.?\d+(?:e-?\d+)?/g);
+  let i = 0, cmd = '';
+  const need = { M: 1, L: 1, Q: 2, C: 3, Z: 0 };
+  while (i < tk.length) {
+    if (/[MLCQZ]/.test(tk[i])) cmd = tk[i++];
+    const pts = [];
+    for (let k = 0; k < need[cmd]; k++) { pts.push(V(+tk[i], +tk[i + 1])); i += 2; }
+    out.push([cmd, ...pts]);
+    if (cmd === 'M') cmd = 'L';
+  }
+  cache.set(d, out);
+  return out;
+}
+const mapPath = (d, f) => P(d).map(c => [c[0], ...c.slice(1).map(f)]);
+function p2d(d) {
+  const p = new Path2D();
+  for (const c of P(d)) {
+    const [k, a, b, e] = c;
+    if (k === 'M') p.moveTo(a.x, a.y);
+    else if (k === 'L') p.lineTo(a.x, a.y);
+    else if (k === 'Q') p.quadraticCurveTo(a.x, a.y, b.x, b.y);
+    else if (k === 'C') p.bezierCurveTo(a.x, a.y, b.x, b.y, e.x, e.y);
+    else p.closePath();
+  }
+  return p;
+}
+function flatten(d) {
+  const subs = [];
+  let s = null, cur, start;
+  const curve = (len, f) => { const n = Math.max(2, Math.ceil(len / 4)); for (let i = 1; i <= n; i++) s.pts.push(f(i / n)); };
+  const dist = (a, b) => Math.hypot(b.x - a.x, b.y - a.y);
+  for (const [k, a, b, e] of P(d)) {
+    if (k === 'M') { s = { pts: [a], closed: false }; subs.push(s); cur = start = a; }
+    else if (k === 'L') { const c = cur; curve(dist(c, a), t => mix(c, a, t)); cur = a; }
+    else if (k === 'Q') { const c = cur; curve(dist(c, a) + dist(a, b), t => mix(mix(c, a, t), mix(a, b, t), t)); cur = b; }
+    else if (k === 'C') { const c = cur; curve(dist(c, a) + dist(a, b) + dist(b, e), t => mix(mix(mix(c, a, t), mix(a, b, t), t), mix(mix(a, b, t), mix(b, e, t), t), t)); cur = e; }
+    else { const c = cur; if (dist(c, start) > 1) curve(dist(c, start), t => mix(c, start, t)); s.closed = true; }
+  }
+  return subs;
+}
+/* Brush outline: a filled ribbon, heavier on lower and leading edges. `reveal` draws it on. */
+function brush(d, width = 6, color = INK, alpha = 1, reveal = 1) {
+  if (reveal <= 0) return;
+  g.save(); g.globalAlpha *= alpha; g.fillStyle = color;
+  for (const sub of flatten(d)) {
+    let pts = sub.pts, closed = sub.closed;
+    if (reveal < 1) { pts = pts.slice(0, Math.max(2, Math.ceil(pts.length * reveal))); closed = false; }
+    if (closed && Math.hypot(pts[0].x - pts.at(-1).x, pts[0].y - pts.at(-1).y) < 1) pts = pts.slice(0, -1);
+    const m = pts.length;
+    if (m < 2) continue;
+    let area = 0;
+    for (let i = 0; i < m; i++) { const p = pts[i], q = pts[(i + 1) % m]; area += p.x * q.y - q.x * p.y; }
+    const dir = area >= 0 ? 1 : -1, outer = [], inner = [];
+    for (let i = 0; i < m; i++) {
+      const a = pts[closed ? (i - 2 + m * 2) % m : Math.max(0, i - 2)], b = pts[closed ? (i + 2) % m : Math.min(m - 1, i + 2)];
+      const n = unit(dir * (b.y - a.y), -dir * (b.x - a.x));
+      let w = width * (.68 + .78 * Math.max(0, n.y * .9 + n.x * .35) + .1 * Math.sin(i * .11));
+      if (!closed) w *= Math.min(1, .25 + i / 7, .25 + (m - 1 - i) / 7);
+      outer.push(add(pts[i], n, w * .62)); inner.push(add(pts[i], n, -w * .38));
+    }
+    const poly = (arr) => { g.moveTo(arr[0].x, arr[0].y); for (const p of arr) g.lineTo(p.x, p.y); };
+    g.beginPath();
+    if (closed) { poly(outer); g.closePath(); poly(inner.reverse()); g.closePath(); }
+    else { poly(outer); for (let i = m - 1; i >= 0; i--) g.lineTo(inner[i].x, inner[i].y); g.closePath(); }
+    g.fill();
+  }
+  g.restore();
+}
+function fill(d, color, alpha = 1) {
+  g.save(); g.globalAlpha *= alpha; g.fillStyle = color; g.fill(p2d(d)); g.restore();
+}
+function inked(d, color, w = 6) { fill(d, color); brush(d, w); }
+function line(d, color, w, dash, offset = 0) {
+  g.save(); g.strokeStyle = color; g.lineWidth = w; g.lineCap = g.lineJoin = 'round';
+  if (dash) { g.setLineDash(dash); g.lineDashOffset = offset; }
+  g.stroke(p2d(d)); g.restore();
+}
+/* smooth closed/open blob through points */
+function smooth(pts, closed = true) {
+  const n = pts.length, at = i => closed ? pts[(i + n) % n] : pts[clamp(i, 0, n - 1)];
+  const out = [['M', pts[0]]];
+  for (let i = 0; i < (closed ? n : n - 1); i++) {
+    const a = at(i - 1), b = at(i), c = at(i + 1), d = at(i + 2);
+    out.push(['C', V(b.x + (c.x - a.x) / 6, b.y + (c.y - a.y) / 6), V(c.x - (d.x - b.x) / 6, c.y - (d.y - b.y) / 6), c]);
+  }
+  if (closed) out.push(['Z']);
+  return out;
+}
+const poly = pts => [['M', pts[0]], ...pts.slice(1).map(p => ['L', p]), ['Z']];
+const blob = (x, y, rx, ry, wob = .06) => smooth([0, 1, 2, 3, 4, 5, 6, 7].map(i => {
+  const a = i / 8 * TAU, k = 1 + wob * Math.sin(i * 2.7 + x);
+  return V(x + Math.cos(a) * rx * k, y + Math.sin(a) * ry * k);
+}));
+
+/* ================= heads (drawn around neck anchor 940,440) ================= */
+const HEADS = {
+  australo: {
+    seg: 'M895 400L876 397Q892 388 892 375C882 345 896 318 920 304L908 288Q928 294 932 292L934 272Q944 287 948 294C985 290 1008 312 1024 324C1046 330 1054 346 1040 357C1035 363 1037 368 1045 372C1064 374 1086 384 1095 398C1104 415 1098 427 1087 433C1096 446 1089 463 1068 469C1045 479 1015 475 1000 463C985 462 973 468 973 482',
+    face: 'M998 332C1030 316 1060 328 1075 350L1140 360L1140 505L968 505L984 462L1000 456L978 440L996 430L976 410L995 402L980 380L1001 372L988 352Z',
+    ear: [942, 398, 1], eye: [1022, 387], brow: [1016, 355], nose: [1086, 402, 1], mouth: 'M1089 434C1070 441 1046 448 1021 437'
+  },
+  ape: {
+    seg: 'M895 400C872 378 874 340 900 322L892 303Q912 312 918 314L922 294Q936 308 942 314C970 310 996 318 1012 336C1036 330 1058 342 1048 362C1040 368 1040 374 1048 378C1078 374 1108 394 1114 420C1122 448 1108 472 1078 479C1046 492 1004 484 988 468C980 468 973 472 973 482',
+    face: 'M996 340C1024 325 1052 332 1064 350L1140 370L1140 505L975 505L990 470L976 452L994 440L978 418L998 404L984 382L1002 372L990 355Z',
+    ear: [932, 392, 1.4], eye: [1022, 385], brow: [1016, 356], nose: [1090, 405, .8], mouth: 'M1110 446C1085 454 1055 460 1026 449'
+  },
+  habilis: {
+    seg: 'M895 400L878 402Q890 388 884 376C868 340 884 300 916 290L910 272Q928 282 936 282L944 262Q950 276 958 281C996 278 1026 300 1035 330C1052 340 1052 355 1040 360C1036 366 1040 372 1045 375C1062 380 1086 395 1083 409C1083 420 1074 422 1067 421C1078 436 1074 453 1058 458C1048 476 1015 474 1000 464C985 462 973 468 973 482',
+    hair: 'M820 200L1040 200L1042 318L1020 306L1010 326L990 308L976 326L958 312L962 350L940 340L946 376L925 372L928 420L905 410L900 440L820 440Z',
+    ear: [938, 396, 1], eye: [1018, 388], brow: [1012, 357], nose: [1072, 404, .9], mouth: 'M1071 440C1056 445 1038 448 1018 439'
+  },
+  erectus: {
+    seg: 'M895 400L872 408Q884 392 874 384C852 372 862 338 872 330L858 322Q872 318 880 316C892 298 908 292 920 291L920 274Q934 285 944 286C985 284 1016 302 1028 325C1058 328 1064 350 1044 357C1038 362 1040 368 1048 370C1062 384 1094 398 1088 413C1084 424 1068 420 1060 420C1068 434 1064 448 1052 452C1052 470 1030 482 1005 472C990 466 973 468 973 482',
+    hair: 'M800 220L1030 220L1032 320L1008 304L996 322L974 306L962 328L944 318L946 362L924 356L930 398L908 392L912 436L800 450Z',
+    ear: [938, 398, 1], eye: [1018, 386], brow: [1014, 352], nose: [1076, 406, 1], mouth: 'M1058 438C1046 444 1032 446 1014 440'
+  },
+  sapiens: {
+    seg: 'M895 400C870 420 850 430 826 428Q850 408 848 392C830 370 836 340 852 322C850 276 892 250 940 250L938 232Q954 244 968 250C1018 252 1050 298 1042 348C1040 362 1040 370 1044 372C1056 386 1076 404 1070 413C1064 420 1052 416 1048 417C1054 428 1052 436 1044 439C1052 452 1052 470 1035 475C1015 482 995 470 988 462C978 466 973 470 973 482',
+    hair: 'M780 180L1070 180L1052 320L1024 290L1016 314L990 290L978 316L960 302L966 346L944 338L950 380L920 374L924 430L896 424L900 470L780 470Z',
+    ear: [938, 388, 1], eye: [1006, 370], brow: [1002, 342], nose: [1062, 406, .75], mouth: 'M1045 438C1032 445 1018 446 1002 438'
+  },
+  modern: {
+    seg: 'M895 400C872 385 850 355 852 322C848 270 890 248 932 250C940 222 990 214 1020 232C1008 236 1002 240 1002 244C1030 242 1052 262 1050 282C1042 276 1036 278 1034 282C1046 300 1046 325 1042 348C1040 362 1040 370 1044 372C1056 386 1076 404 1070 413C1064 420 1052 416 1048 417C1054 428 1052 436 1044 439C1052 452 1052 470 1035 475C1015 482 995 470 988 462C978 466 973 470 973 482',
+    hair: 'M800 180L1080 180L1060 290C1030 280 1000 275 975 290C960 310 965 340 955 360L940 352L934 372C915 380 915 410 900 420L800 440Z',
+    ear: [936, 388, 1], eye: [1006, 370], brow: [1002, 342], nose: [1062, 406, .75], mouth: 'M1045 436C1032 449 1014 449 1000 434'
+  }
+};
+
+/* ================= body plans ================= */
+const SPECIES = {
+  ape:     { head: 'ape', T: 222, th: 112, sh: 105, ua: 150, fa: 142, cv: 108, bv: 84, rt: 62, hs: 1, hand: 1.08, base: HAIR, hairy: true, stride: 180 },
+  australo:{ head: 'australo', T: 207, th: 135, sh: 130, ua: 125, fa: 112, cv: 96, bv: 76, rt: 58, hs: 1, hand: 1, base: HAIR, hairy: true, stride: 250 },
+  habilis: { head: 'habilis', T: 205, th: 148, sh: 140, ua: 122, fa: 110, cv: 82, bv: 68, rt: 52, hs: .98, hand: 1, base: SKIN, fur: true, wrap: '#7A4B2A', stride: 260 },
+  erectus: { head: 'erectus', T: 212, th: 168, sh: 160, ua: 122, fa: 108, cv: 76, bv: 62, rt: 48, hs: .93, hand: .95, base: SKIN, wrap: '#8A5A33', stride: 320 },
+  sapiens: { head: 'sapiens', T: 210, th: 176, sh: 166, ua: 120, fa: 104, cv: 70, bv: 57, rt: 44, hs: .92, hand: .9, base: SKIN, tunic: '#9A6B3F', stride: 320 },
+  modern:  { head: 'modern', T: 208, th: 172, sh: 164, ua: 118, fa: 104, cv: 70, bv: 57, rt: 43, hs: .94, hand: .9, base: SKIN, clothes: true, stride: 310 }
+};
+
+/* ================= rig ================= */
+function ik(a, b, l1, l2, sign) {
+  let dx = b.x - a.x, dy = b.y - a.y, d = Math.hypot(dx, dy) || 1;
+  const dd = clamp(d, Math.abs(l1 - l2) + 2, l1 + l2 - .5);
+  const base = Math.atan2(dy, dx), a1 = Math.acos(clamp((l1 * l1 + dd * dd - l2 * l2) / (2 * l1 * dd), -1, 1));
+  return { mid: V(a.x + l1 * Math.cos(base + sign * a1), a.y + l1 * Math.sin(base + sign * a1)), end: V(a.x + dx / d * dd, a.y + dy / d * dd) };
+}
+const stamp = (d, from, to, ang = 0, s = 1) => mapPath(d, p => add(to, rotV((p.x - from.x) * s, (p.y - from.y) * s, ang)));
+const bow = (a, b, k = 0) => {             // hand-shaped curve; positive k bulges outward
+  const n = unit(b.y - a.y, -(b.x - a.x));
+  return ['C', add(mix(a, b, .33), n, k), add(mix(a, b, .67), n, k), b];
+};
+const normalOf = (a, b) => unit(b.y - a.y, -(b.x - a.x));
+const avg = (a, b) => unit(a.x + b.x, a.y + b.y);
+
+const HAND = 'M806 665C812 690 815 718 802 728C795 734 790 724 790 713C788 733 778 740 770 734C764 728 768 716 768 710C762 726 752 726 749 718C744 703 748 678 762 660';
+const FOOT = 'M1040 855C1065 862 1095 860 1112 868C1134 870 1136 888 1120 890C1130 900 1116 910 1102 903C1075 906 1030 904 1005 900C985 896 982 872 992 855';
+const HAND0 = V(784, 662), FOOT0 = V(1016, 855);
+
+function skeleton(sp, q) {
+  const lean = q.lean * DEG, s = V(Math.sin(lean), -Math.cos(lean)), f = V(Math.cos(lean), Math.sin(lean));
+  const pel = V(q.px, q.py);
+  const T = (u, v) => add(add(pel, s, u * sp.T), f, v);
+  const br = q.br || 0;
+  const neck = add(T(1, 0), V(0, -br * 3), 1);
+  const shoulder = T(.8, -14);
+  const sk = { pel, T, neck, shoulder, br };
+  for (const side of ['n', 'f']) {
+    const far = side === 'f';
+    const hip = add(pel, V(far ? 12 : -4, far ? -6 : 0));
+    const leg = ik(hip, V(q[side + 'ax'], q[side + 'ay']), sp.th, sp.sh, -1);
+    const sh = add(shoulder, V(far ? 6 : 0, far ? -4 : 0));
+    const arm = ik(sh, V(q[side + 'wx'], q[side + 'wy']), sp.ua, sp.fa, 1);
+    sk[side] = { hip, knee: leg.mid, ankle: leg.end, rot: q[side + 'r'] * DEG, sh, elbow: arm.mid, wrist: arm.end };
+  }
+  return sk;
+}
+function legParts(sp, L) {
+  const n1 = normalOf(L.hip, L.knee), n2 = normalOf(L.knee, L.ankle), nk = avg(n1, n2);
+  const k = sp.rt / 58;
+  return { n1, n2, kf: add(L.knee, nk, 31 * k), kb: add(L.knee, nk, -31 * k),
+    foot: stamp(FOOT, FOOT0, L.ankle, L.rot), af: add(L.ankle, rotV(24, 0, L.rot)), ab: add(L.ankle, rotV(-24, 0, L.rot)) };
+}
+function armShape(sp, A) {
+  const n1 = normalOf(A.sh, A.elbow), n2 = normalOf(A.elbow, A.wrist), ne = avg(n1, n2), k = sp.rt / 58;
+  const dir = unit(A.wrist.x - A.elbow.x, A.wrist.y - A.elbow.y), ang = Math.atan2(-dir.x, dir.y);
+  const hand = stamp(HAND, HAND0, A.wrist, ang, sp.hand);
+  const sf = add(A.sh, n1, 34 * k), ef = add(A.elbow, ne, 27 * k), wf = hand[0][1];
+  const wb = hand.at(-1).at(-1), eb = add(A.elbow, ne, -30 * k), sb = add(A.sh, n1, -40 * k);
+  const up = unit(A.sh.x - A.elbow.x, A.sh.y - A.elbow.y);
+  const cap = add(A.sh, up, 44 * k);
+  const outline = [['M', sf], bow(sf, ef, 9 * k), bow(ef, wf, 6 * k), ...hand.slice(1), bow(wb, eb, 4 * k), bow(eb, sb, 13 * k), ['Q', add(sb, up, 34 * k), cap]];
+  return { outline, full: [...outline, ['Q', add(sf, up, 30 * k), sf], ['Z']], hand, ang, n1, dir };
+}
+function bodyShape(sp, sk, q) {
+  const H = HEADS[sp.head], rot = ((q.lean - 15) * .22 + (q.hr || 0)) * DEG;
+  const hf = d => stamp(d, V(940, 440), sk.neck, rot, sp.hs);
+  const head = hf(H.seg), h0 = head[0][1], h1 = head.at(-1).at(-1);
+  const L = sk.n, lp = legParts(sp, L), T = sk.T, br = sk.br * 5;
+  const chest = T(.56, sp.cv + br), belly = T(.14, sp.cv * .72 + br * .5), groin = T(-.02, sp.rt * .9);
+  const butt = T(-.1, -sp.rt * 1.1), low = T(.15, -sp.bv), midB = T(.52, -sp.bv), upB = T(.84, -sp.bv * .95);
+  const tuftA = sp.hairy ? add(midB, sub(T(.52, -20), T(.52, 0)), .8) : midB;
+  const d = [...head,
+    bow(h1, chest, 14), bow(chest, belly, 6), bow(belly, groin, 2),
+    bow(groin, lp.kf, 10), bow(lp.kf, lp.af, 4), ...lp.foot.slice(1),
+    bow(lp.ab, lp.kb, 14), bow(lp.kb, butt, 10),
+    bow(butt, low, 20), bow(low, midB, 2), ...(sp.hairy ? [['L', tuftA], ['L', add(midB, sub(T(.62, 0), T(.55, 0)), 1)]] : []),
+    bow(sp.hairy ? add(midB, sub(T(.62, 0), T(.55, 0)), 1) : midB, upB, 6), bow(upB, h0, 10), ['Z']];
+  return { d, hf, lp, H };
+}
+function sub(a, b) { return V(a.x - b.x, a.y - b.y); }
+const zig = (a, b, n, amp) => {
+  const nv = normalOf(a, b), out = [a];
+  for (let i = 1; i < n * 2; i++) out.push(add(mix(a, b, i / (n * 2)), nv, i % 2 ? amp : -amp * .3));
+  out.push(b); return out;
+};
+function clipFill(shapeD, color, patches) {
+  fill(shapeD, color);
+  g.save(); g.clip(p2d(shapeD));
+  for (const [d, c] of patches) fill(d, c);
+  g.restore();
+}
+function bodyPatches(sp, sk, b, far) {
+  const T = sk.T, out = [], skin = far ? SKIN_FAR : SKIN;
+  const H = b.H, L = sk.n;
+  if (sp.hairy) {
+    out.push([b.hf(H.face), SKIN]);
+    if (sp.head !== 'ape') out.push([poly([T(.9, 62), ...zig(T(.66, 44), T(.02, 36), 4, 13), T(-.05, 190), T(.9, 190)]), SKIN]);
+    else out.push([poly([T(.6, 90), ...zig(T(.5, 66), T(.14, 50), 3, 12), T(.1, 170), T(.6, 170)]), SKIN]);
+    footPatch(out, L, skin);
+  } else {
+    if (sp.fur) out.push([poly([T(1.05, -140), ...zig(T(.98, -34), T(.18, -54), 6, 14), T(.15, -140)]), HAIR]);
+    out.push([b.hf(H.hair), HAIR]);
+    if (sp.wrap) out.push([poly([...zig(T(.24, 150), T(.24, -150), 2, 3), ...zig(T(-.2, -150), T(-.2, 150), 9, 12)]), sp.wrap]);
+    if (sp.tunic) {
+      out.push([poly([T(.9, -150), ...zig(T(.86, -20), T(.62, 130), 2, 6), T(.3, 160), ...zig(T(-.36, 140), T(-.36, -150), 9, 14)]), sp.tunic]);
+      out.push([blob(T(.3, -20).x, T(.3, -20).y, 9, 14), '#6B4526'], [blob(T(.52, 24).x, T(.52, 24).y, 12, 8), '#6B4526']);
+    }
+    if (sp.clothes) {
+      out.push([poly([T(.87, -150), T(.9, -5), T(.82, 30), T(.9, 130), T(.16, 150), T(.16, -150)]), '#3E9C93']);
+      const k = mix(L.hip, L.knee, .62), n = normalOf(L.hip, L.knee);
+      out.push([poly([T(.18, -150), T(.18, 140), add(k, n, 110), add(k, n, -110), T(-.3, -150)]), '#51689A']);
+    }
+  }
+  return out;
+}
+function footPatch(out, L, skin) {
+  const f = p => add(L.ankle, rotV(p[0], p[1], L.rot));
+  out.push([poly([[-60, -5], [-30, -13], [-16, -1], [-6, -15], [6, -1], [16, -12], [32, 0], [160, -20], [160, 90], [-80, 90]].map(f)), skin]);
+}
+
+/* draw one character; q = pose */
+function human(sp, q, o = {}) {
+  const sk = skeleton(sp, q), flat = o.flat;
+  const b = bodyShape(sp, sk, q), aN = armShape(sp, sk.n), aF = armShape(sp, sk.f);
+  const lf = legParts(sp, sk.f);
+  const hipF = sk.f.hip, n1 = lf.n1, k = sp.rt / 58;
+  const t1 = add(hipF, n1, 46 * k), t2 = add(hipF, n1, -50 * k);
+  const farLeg = [['M', t1], bow(t1, lf.kf, 12), bow(lf.kf, lf.af, 4), ...lf.foot.slice(1), bow(lf.ab, lf.kb, 14), bow(lf.kb, t2, 9), ['Q', add(hipF, V(0, -60 * k)), t1], ['Z']];
+  if (flat) {
+    for (const d of [aF.full, farLeg, b.d, aN.full]) fill(d, flat);
+    return sk;
+  }
+  const armPatches = (A, side, far) => {
+    const out = [], a = sk[side], skin = far ? SKIN_FAR : SKIN;
+    if (sp.hairy) {
+      const f = p => add(a.wrist, rotV(p[0], p[1], A.ang));
+      out.push([poly([[-60, -8], [-22, -18], [-12, -4], [-2, -20], [8, -3], [18, -16], [60, -2], [60, 110], [-60, 110]].map(f)), skin]);
+    }
+    if (sp.tunic || sp.clothes) {
+      const m = mix(a.sh, a.elbow, sp.clothes ? .6 : .2), n = normalOf(a.sh, a.elbow), u = unit(a.sh.x - a.elbow.x, a.sh.y - a.elbow.y);
+      const c = sp.clothes ? (far ? '#317F77' : '#3E9C93') : sp.tunic;
+      out.push([poly([add(m, n, 90), add(m, n, -90), add(add(a.sh, u, 100), n, -90), add(add(a.sh, u, 100), n, 90)]), c]);
+    }
+    return out;
+  };
+  const farBase = sp.hairy ? HAIR_FAR : SKIN_FAR;
+  // far arm
+  clipFill(aF.full, farBase, armPatches(aF, 'f', true)); brush(aF.outline, 6);
+  // far leg
+  const fp = [];
+  if (sp.hairy) footPatch(fp, sk.f, SKIN_FAR);
+  if (sp.wrap) fp.push([blob(hipF.x, hipF.y, 95, 75), '#6C4225']);
+  if (sp.tunic) fp.push([blob(hipF.x, hipF.y, 90, 90), '#7C5431']);
+  if (sp.clothes) fp.push([blob(hipF.x, hipF.y, 105, 105), '#3F5481']);
+  clipFill(farLeg, farBase, fp); brush(farLeg, 6.5);
+  toes(sk.f);
+  // body + near leg: one silhouette
+  clipFill(b.d, sp.base, bodyPatches(sp, sk, b)); brush(b.d, 7);
+  toes(sk.n);
+  const L = sk.n, T = sk.T;
+  brush([['M', T(.02, -sp.rt * .1)], ['C', T(.14, sp.rt * .3), T(.08, sp.rt * .7), T(-.04, sp.rt * .85)]], 3);
+  brush([['M', add(L.knee, V(-4, -4))], ['Q', add(L.knee, V(14, 0)), add(L.knee, V(24, 8))]], 2.8);
+  if (sp.hairy) for (const [u, v] of [[.78, -52], [.22, -48]]) {
+    const p = T(u, v); brush([['M', p], ['L', add(p, V(-9, 19))], ['L', add(p, V(4, 13))], ['L', add(p, V(-3, 34))]], 2.8);
+  }
+  face(sp, b, q);
+  // near arm, open at the shoulder: no seam
+  clipFill(aN.full, sp.base, armPatches(aN, 'n', false)); brush(aN.outline, 7);
+  brush(stamp('M800 672Q792 690 797 712', HAND0, sk.n.wrist, aN.ang, sp.hand), 3);
+  return sk;
+}
+function toes(L) {
+  for (const d of ['M1103 872C1112 874 1118 881 1120 889', 'M1086 882C1096 886 1101 894 1102 902']) brush(stamp(d, FOOT0, L.ankle, L.rot), 3.5);
+}
+function face(sp, b, q) {
+  const H = b.H, hf = b.hf, [ex, ey, es] = H.ear, [x, y] = H.eye, [bx, by] = H.brow, [nx, ny, ns] = H.nose;
+  const at = (d, ox, oy, s = 1) => hf(mapPath(d, p => V(ox + p.x * s, oy + p.y * s)));
+  inked(at('M8 -24C-10 -43 -38 -30 -34 -6C-33 14 -16 29 0 23C10 19 13 10 9 0C16 -8 15 -18 8 -24Z', ex, ey, es), SKIN, 4.5);
+  brush(at('M-3 -17C-20 -22 -25 -3 -14 6C-8 10 -5 4 -1 7', ex, ey, es), 3);
+  if (q.blink) brush(at('M-17 0C-8 10 8 11 18 -2', x, y), 4.5);
+  else {
+    inked(at('M-16 2C-18 -13 -5 -22 6 -19C19 -16 22 0 15 10C7 21 -14 18 -16 2Z', x, y), '#FFF6DF', 3.8);
+    const lx = x + (q.lx || 0), ly = y + (q.ly || 0);
+    fill(at('M4 -6C11 -8 16 -2 14 5C12 12 3 12 1 5C-1 0 0 -4 4 -6Z', lx, ly), INK);
+    fill(at('M8 -4C11 -4 12 -1 10 0C8 1 6 -3 8 -4Z', lx, ly), '#FFF6DF');
+    brush(at('M-18 -6C-8 -16 6 -18 20 -10', x, y), 3.6);
+  }
+  const lift = q.brow || 0;
+  inked(at('M-28 7C-20 -10 2 -14 26 -5C33 -1 30 7 22 4C4 -2 -12 1 -22 12C-28 16 -31 13 -28 7Z', bx, by - lift), '#A94A1E', 3.5);
+  fill(at('M-14 -15C-2 -23 17 -10 16 6C15 18 0 16 -8 9C-17 1 -21 -10 -14 -15Z', nx, ny, ns), INK);
+  fill(at('M-6 -13C0 -14 5 -11 7 -7C2 -8 -2 -9 -6 -13Z', nx, ny, ns), '#FFF6DF', .75);
+  if (q.open) inked(hf(blob((P(H.mouth)[0][1].x + P(H.mouth)[1][3].x) / 2 + 12, P(H.mouth)[0][1].y + 6, 17, 13)), '#6B1F14', 3.5);
+  else brush(hf(H.mouth), 4);
+}
+
+/* ================= poses ================= */
+const GY = 902;
+function mixPose(a, b, t) {
+  const o = {};
+  for (const k in a) o[k] = typeof a[k] === 'number' ? lerp(a[k], b[k] ?? a[k], t) : a[k];
+  return o;
+}
+function keys(t, list) {          // [[time, pose], ...] with ease and holds
+  if (t <= list[0][0]) return { ...list[0][1] };
+  for (let i = 1; i < list.length; i++) if (t < list[i][0]) return mixPose(list[i - 1][1], list[i][1], ease((t - list[i - 1][0]) / (list[i][0] - list[i - 1][0])));
+  return { ...list.at(-1)[1] };
+}
+const PO = o => ({ px: 880, py: 625, lean: 15, nax: 850, nay: 852, nr: 0, fax: 920, fay: 852, fr: 0, nwx: 940, nwy: 680, fwx: 880, fwy: 680, hr: 0, br: 0, brow: 0, lx: 0, ly: 0, ...o });
+function alive(q, t) { q.br = Math.sin(t * 2.4) * .8; q.blink = ((t + .9) % 3.1) < .15; return q; }
+function stand(sp, x, o = {}) {
+  const py = GY - 50 - (sp.th + sp.sh) * .97, sx = x + sp.T * .2;
+  return PO({ px: x, py, lean: 8, nax: x - 30, fax: x + 34, nwx: sx + 14, nwy: py + 26, fwx: sx + 46, fwy: py + 20, ...o });
+}
+/* walk: planted ankles are fixed in world space, so feet never slide */
+function walk(sp, x0, d, ground = () => GY) {
+  const S = sp.stride, c = d / S, hx = x0 + d;
+  const foot = off => {
+    const cc = c + off, k = Math.floor(cc), p = cc - k;
+    const plant = n => x0 + S * (n + .3 - off);
+    const flatAt = n => V(plant(n), ground(plant(n)) - 50);
+    const toeAt = (n, r) => { const f = flatAt(n), ball = V(f.x + 70, f.y + 50); return sub(ball, rotV(70, 50, r * DEG)); };
+    if (p < .45) return { ...flatAt(k), r: 0 };
+    if (p < .6) { const r = 28 * ease((p - .45) / .15); return { ...toeAt(k, r), r }; }
+    const u = (p - .6) / .4, pos = mix(toeAt(k, 28), flatAt(k + 1), ease(u));
+    pos.y -= Math.sin(u * Math.PI) * 38;
+    return { ...pos, r: u < .7 ? lerp(28, -10, u / .7) : lerp(-10, 0, (u - .7) / .3) };
+  };
+  const n = foot(0), f = foot(.5);
+  const gy = ground(hx), py = gy - 50 - (sp.th + sp.sh) * .925 - Math.cos((c - .3) * TAU * 2) * 9;
+  const sw = Math.sin((c - .12) * TAU);                        // contralateral arm swing, slightly lagged
+  const sx = hx + sp.T * .22, sy = py - sp.T * .78, R = (sp.ua + sp.fa) * .93;
+  const hand = a => V(sx + Math.sin(a) * R, sy + Math.cos(a) * R);
+  const hn = hand(.08 - sw * .5), hf = hand(.08 + sw * .5);
+  return PO({ px: hx, py, lean: 14, nax: n.x, nay: n.y, nr: n.r, fax: f.x, fay: f.y, fr: f.r, nwx: hn.x, nwy: hn.y, fwx: hf.x, fwy: hf.y, hr: Math.sin(c * TAU * 2) * 1.5 });
+}
+
+/* ================= background ================= */
+let seed = 7;
+const rnd = (a = 0, b = 1) => a + (b - a) * ((seed = (seed * 16807) % 2147483647) / 2147483647);
+function offscreen(w, h, draw) {
+  const c = document.createElement('canvas'); c.width = w; c.height = h;
+  const old = g; g = c.getContext('2d'); draw(); g = old; return c;
+}
+let paper;
+function makePaper() {
+  const noise = (w, h) => offscreen(w, h, () => {
+    const img = g.createImageData(w, h);
+    for (let i = 0; i < img.data.length; i += 4) { const v = 128 + (rnd() - .5) * 150; img.data[i] = img.data[i + 1] = img.data[i + 2] = v; img.data[i + 3] = 255; }
+    g.putImageData(img, 0, 0);
+  });
+  const fine = noise(960, 540), coarse = noise(40, 24);
+  paper = offscreen(W, H, () => {
+    g.fillStyle = '#808080'; g.fillRect(0, 0, W, H);
+    g.globalAlpha = .6; g.drawImage(fine, 0, 0, W, H);
+    g.globalAlpha = .4; g.drawImage(coarse, 0, 0, W, H);
+  });
+}
+function texture(a = .5) { g.save(); g.globalCompositeOperation = 'soft-light'; g.globalAlpha = a; g.drawImage(paper, 0, 0, W, H); g.restore(); }
+function gradient(y0, y1, stops) { const gr = g.createLinearGradient(0, y0, 0, y1); stops.forEach((c, i) => gr.addColorStop(i / (stops.length - 1), c)); return gr; }
+function rect(x, y, w, h, c) { g.fillStyle = c; g.fillRect(x, y, w, h); }
+function scallop(cx, cy, rx, ry, bumps, puff) {
+  const pts = [];
+  for (let i = 0; i < bumps; i++) { const a = i / bumps * TAU, j = rnd(.9, 1.08); pts.push(V(cx + Math.cos(a) * rx * j, cy + Math.sin(a) * ry * j)); }
+  const d = [['M', pts[0]]];
+  pts.forEach((p, i) => {
+    const q = pts[(i + 1) % bumps], m = mix(p, q, .5), k = puff * rnd(.8, 1.2);
+    d.push(['Q', V(m.x + (m.x - cx) / rx * k, m.y + (m.y - cy) / ry * k), q]);
+  });
+  d.push(['Z']); return d;
+}
+const at = (x, y, s, fn) => { g.save(); g.translate(x, y); g.scale(s, s); fn(); g.restore(); };
+function cloud(x, y, s) {
+  at(x, y, s, () => {
+    const d = 'M-110 30C-150 28 -148 -20 -104 -18C-108 -58 -50 -72 -30 -40C-24 -92 58 -90 58 -36C88 -60 132 -36 112 -6C156 -8 154 42 108 40C96 68 48 66 34 46C14 74 -40 72 -48 42C-66 62 -108 58 -110 30Z';
+    fill(d, '#E4EFE9', .93);
+    fill('M-100 22C-70 40 -52 24 -44 32C-20 58 18 56 34 30C54 52 92 50 102 26C118 30 132 24 134 12C140 36 122 42 108 40C96 68 48 66 34 46C14 74 -40 72 -48 42C-66 62 -108 58 -100 22Z', '#C3DFE4');
+    brush(d, 2.6, '#6B7F8C', .75);
+    brush('M-92 -22C-92 -52 -54 -62 -36 -44', 1.8, '#6B7F8C', .5);
+    brush('M-14 -60C4 -80 40 -76 50 -52', 1.8, '#6B7F8C', .5);
+  });
+}
+function bush(x, y, s) {
+  at(x, y, s, () => {
+    [[-135, 25, 90, 68], [125, 18, 100, 74], [-30, -25, 112, 96], [55, 30, 110, 72]].forEach(([cx, cy, rx, ry]) => {
+      const d = scallop(cx, cy, rx, ry, 17, 20);
+      fill(d, '#3F7A3B'); brush(d, 2.8, '#1F3D22', .8);
+      fill(scallop(cx - 14, cy - 16, rx * .55, ry * .45, 12, 13), '#578F43', .7);
+      for (let i = 0; i < 4; i++) {
+        const px = cx + rnd(-rx * .6, rx * .5), py = cy + rnd(-ry * .5, ry * .4);
+        brush(`M${px.toFixed(0)} ${py.toFixed(0)}Q${(px + 8).toFixed(0)} ${(py - 14).toFixed(0)} ${(px + 17).toFixed(0)} ${(py - 2).toFixed(0)}Q${(px + 26).toFixed(0)} ${(py - 14).toFixed(0)} ${(px + 35).toFixed(0)} ${(py - 2).toFixed(0)}`, 2.3, '#1F3D22', .7);
+      }
+    });
+  });
+}
+function rock(x, y, s) {
+  at(x, y, s, () => {
+    const d = 'M-150 8C-146 -28 -120 -72 -84 -84C-60 -118 -10 -128 28 -106C50 -112 92 -98 104 -66C136 -56 154 -22 150 8C108 24 52 14 6 22C-48 28 -106 22 -150 8Z';
+    fill('M-175 14C-120 -4 120 -6 190 14C120 34 -100 34 -175 14Z', '#56682F', .45);
+    fill(d, '#9C98B3');
+    fill('M28 -106C50 -112 92 -98 104 -66C136 -56 154 -22 150 8C108 24 52 14 34 18C62 -22 56 -70 28 -106Z', '#85809F');
+    fill('M-76 -76C-52 -102 -18 -108 6 -100C-18 -86 -48 -82 -62 -56C-76 -52 -86 -60 -76 -76Z', '#B8B4C9');
+    brush(d, 4, '#27242F', .9);
+    brush('M28 -106C50 -78 58 -46 46 -16', 3, '#27242F', .7);
+    brush('M-108 -30C-92 -38 -84 -24 -66 -28', 2.4, '#27242F', .6);
+    brush('M80 -30C88 -20 86 -8 94 2', 2.4, '#27242F', .6);
+  });
+}
+function tuft(x, y, s = 1) {
+  at(x, y, s, () => brush('M-26 -8L-14 7L-6 -16L2 5L15 -9L12 6C24 3 36 8 46 5', 2.7, '#2E3A1B', .8));
+}
+function fence(y0, y1) {
+  for (let x = -20, i = 0; x < 1940; x += 74, i++) {
+    const top = y0 + rnd(-8, 8), m = x + 36;
+    const d = poly([V(x, top + 40), V(m + rnd(-4, 4), top), V(x + 72, top + 42), V(x + 73, y1), V(x + 1, y1)]);
+    fill(d, i % 3 ? '#A7A3BD' : '#9C98B3');
+    fill(poly([V(x + 56, top + 30), V(x + 72, top + 42), V(x + 73, y1), V(x + 56, y1)]), '#8F8BA8', .6);
+    brush(d, 2.6, '#2D2A3A', .85);
+    for (let k = 0; k < 2; k++) {
+      const gx = x + 18 + k * 28 + rnd(-6, 6), gy = top + rnd(70, 180);
+      brush(`M${gx} ${gy}C${gx - 7} ${gy + 40} ${gx + 8} ${gy + 80} ${gx - 1} ${gy + rnd(120, 190)}`, 1.9, '#3B374A', .55);
+    }
+  }
+}
+const clouds = [];
+function meadow(kind) {
+  return offscreen(W, H, () => {
+    seed = 7 + kind.length * 31;
+    rect(0, 0, W, H, gradient(0, 750, ['#4FA6C9', '#83C4DA', '#9FD3E3', '#C9E5E4']));
+    if (kind !== 'fence') fill('M0 690C180 600 330 660 500 650C700 560 880 640 1080 660C1260 590 1420 580 1600 650C1720 610 1840 620 1920 640L1920 790L0 790Z', '#8FB5A0', .75);
+    bush(190, kind === 'fence' ? 525 : 690, 1.05); bush(1710, kind === 'fence' ? 505 : 665, 1.2);
+    if (kind === 'fence') fence(505, 762); else bush(1340, 728, .55);
+    const edge = 'M0 748C220 734 420 756 660 744C900 732 1080 758 1320 746C1540 736 1740 752 1920 740';
+    fill(edge + 'L1920 1080L0 1080Z', gradient(740, 1080, ['#94A858', '#8DA352', '#66773A']));
+    fill(edge + 'L1920 766C1600 782 1300 760 960 774C640 786 300 762 0 778Z', '#607C39', .7);
+    brush(edge, 3, '#34461F', .75);
+    for (let x = 30; x < 1920; x += rnd(55, 120)) tuft(x, 750 + rnd(-4, 7), rnd(.4, .65));
+    if (kind !== 'fence') { rock(230, 800, .92); rock(398, 818, .46); rock(1745, 955, .62); }
+    [[130, 905], [560, 885], [660, 812], [1225, 848], [1410, 915], [1830, 872], [480, 938], [1150, 932]].forEach(([x, y]) => tuft(x, y, rnd(.8, 1.1)));
+    texture(.55);
+  });
+}
+function sky(t, key = 'meadow') {
+  g.drawImage(BG[key], 0, 0);
+  [[930, 130, 0], [1600, 190, 1], [330, 385, 2]].forEach(([x, y, i]) => g.drawImage(clouds[i], x - 200 + t * (3 + i) - 90, y - 130));
+}
+
+/* ================= explainer graphics ================= */
+const FONT = s => `${s}px "Patrick Hand","Comic Sans MS","Chalkboard SE",cursive`;
+function text(str, x, y, size, o = {}) {
+  g.save(); g.font = FONT(size); g.textAlign = o.align || 'left'; g.globalAlpha *= o.alpha ?? 1;
+  if (o.stroke) { g.strokeStyle = o.stroke; g.lineWidth = o.sw || 14; g.lineJoin = 'round'; g.strokeText(str, x, y); }
+  g.fillStyle = o.color || INK; g.fillText(str, x, y); g.restore();
+}
+function handBox(x, y, w, h, color = CREAM) {
+  const d = `M${x + 14} ${y + 4}C${x + w * .3} ${y - 4} ${x + w * .7} ${y + 8} ${x + w - 12} ${y}C${x + w + 4} ${y + 2} ${x + w + 2} ${y + 14} ${x + w} ${y + 24}C${x + w - 6} ${y + h * .45} ${x + w + 6} ${y + h * .7} ${x + w - 2} ${y + h - 14}C${x + w - 4} ${y + h + 2} ${x + w - 18} ${y + h} ${x + w - 30} ${y + h - 1}C${x + w * .65} ${y + h - 7} ${x + w * .3} ${y + h + 6} ${x + 16} ${y + h - 2}C${x - 2} ${y + h - 4} ${x} ${y + h - 16} ${x + 2} ${y + h - 30}C${x + 7} ${y + h * .6} ${x - 5} ${y + h * .35} ${x + 2} ${y + 18}C${x + 2} ${y + 8} ${x + 6} ${y + 5} ${x + 14} ${y + 4}Z`;
+  g.save(); g.translate(9, 10); fill(d, INK, .18); g.restore();
+  inked(d, color, 5);
+}
+function pop(k, cx, cy, fn) {
+  if (k <= 0) return;
+  const s = .6 + .4 * backOut(k);
+  g.save(); g.globalAlpha *= clamp(k * 2.5); g.translate(cx, cy); g.scale(s, s); g.translate(-cx, -cy); fn(); g.restore();
+}
+function card(t, t0, title, l1, l2, o = {}) {
+  const x = o.x ?? 60, y = o.y ?? 48, w = o.w ?? 620;
+  pop(prog(t, t0, t0 + .45), x + w / 2, y + 105, () => {
+    handBox(x, y, w, 212);
+    text(title, x + 36, y + 78, o.size || 74);
+    brush(`M${x + 38} ${y + 100}C${x + 180} ${y + 92} ${x + 350} ${y + 108} ${x + w - 100} ${y + 94}`, 7, HAIR, 1, prog(t, t0 + .3, t0 + .9));
+    text(l1, x + 38, y + 145, 40);
+    text(l2, x + 38, y + 190, 40, { color: '#A8441A' });
+  });
+}
+function callout(t, t0, x, y, w, lines, from, ctrl, to) {
+  const h = 34 + lines.length * 50;
+  pop(prog(t, t0, t0 + .35), x + w / 2, y + h / 2, () => {
+    handBox(x, y, w, h);
+    lines.forEach((s, i) => text(s, x + w / 2, y + 54 + i * 50, 46, { align: 'center' }));
+  });
+  if (from) arrow(t, t0 + .2, from, ctrl, to);
+}
+function arrow(t, t0, a, c, b) {
+  const k = ease(prog(t, t0, t0 + .5));
+  if (k <= 0) return;
+  const A = V(...a), C = V(...c), B = V(...b), d = [['M', A], ['Q', C, B]];
+  const pts = flatten(d)[0].pts, cut = pts.slice(0, Math.max(2, Math.ceil(pts.length * k)));
+  const halo = [['M', cut[0]], ...cut.map(p => ['L', p])];
+  line(halo, CREAM, 17); brush(d, 7, INK, 1, k);
+  if (k > .9) {
+    const u = unit(B.x - C.x, B.y - C.y);
+    const h1 = add(B, rotV(u.x, u.y, 2.55), 40), h2 = add(B, rotV(u.x, u.y, -2.55), 40);
+    const hd = [['M', h1], ['L', B], ['L', h2]];
+    line(hd, CREAM, 17); brush(hd, 7);
+  }
+}
+const STOPS = [[210, '7 million'], [600, '3 million'], [850, '2.4 million'], [1100, '2 million'], [1430, '300,000'], [1710, 'Today']];
+const MARK = [[5, 210], [13, 210], [14, 600], [21, 600], [22, 850], [29, 850], [30, 1100], [38, 1100], [39, 1430], [46, 1430], [47, 1500], [52, 1710], [60, 1710]];
+function timeline(t) {
+  if (t < 5) return;
+  let x = MARK[0][1];
+  for (let i = 1; i < MARK.length; i++) if (t >= MARK[i - 1][0]) x = lerp(MARK[i - 1][1], MARK[i][1], ease(prog(t, MARK[i - 1][0], MARK[i][0])));
+  g.save(); g.translate(0, (1 - ease(prog(t, 5, 5.6))) * 160);
+  handBox(90, 952, 1740, 104, '#F8E9C2');
+  brush('M160 988C600 981 1100 996 1760 986', 7);
+  STOPS.forEach(([sx, s]) => {
+    brush(`M${sx - 2} 973C${sx + 3} 983 ${sx - 3} 992 ${sx + 1} 1003`, 6);
+    text(s, sx, 1041, 36, { align: 'center', color: Math.abs(sx - x) < 30 ? '#A8441A' : INK });
+  });
+  brush([['M', V(210, 988)], ['Q', V((210 + x) / 2, 983), V(x + 1, 987)]], 11, HAIR);
+  g.translate(x, 0);
+  inked('M0 985C-8 968 -28 956 -27 935C-26 916 -12 908 1 909C17 908 29 920 28 936C28 956 8 968 0 985Z', HAIR, 5);
+  fill(blob(1, 935, 11, 11), CREAM);
+  g.restore();
+  text('years ago · not to scale', 1800, 940, 26, { align: 'right', alpha: .75, stroke: CREAM, sw: 6 });
+}
+
+/* ================= narration timing ================= */
+const SCENE = [0, 5, 13, 21, 29, 38, 46, 53, 60];
+const LINES = [
+  'How did we become human? Let\'s find out.',
+  'Around seven million years ago, in Africa, our line split from the chimpanzee line.',
+  'About three million years ago, Lucy\'s kind walked on two legs.',
+  'Later, early humans shaped stone tools to cut meat and crack bones.',
+  'Homo erectus travelled far beyond Africa, and humans slowly learned to use fire.',
+  'Around three hundred thousand years ago, our species appeared in Africa.',
+  'We painted, farmed, built cities, and reached the Moon.',
+  'And evolution? It\'s still going. Even in you!'
+];
+const DUR = [3, 5.4, 4.3, 4.5, 5.6, 4.8, 4, 4];
+const said = (i, f) => SCENE[i] + .35 + DUR[i] * f;   // moment a phrase is spoken
+
+/* ================= scenes ================= */
+function scene1(t, tc) {
+  sky(t);
+  rect(0, 0, W, H, 'rgba(255,243,209,.18)');
+  const spots = [['ape', 250, 925, 1, .5], ['australo', 590, 720, -1, .5], ['habilis', 930, 935, 1, .5], ['erectus', 1330, 725, 1, .43], ['sapiens', 1680, 925, -1, .46]];
+  const root = [960, 1045];
+  spots.forEach(([n, x, y], i) => {
+    brush(`M${root[0]} ${root[1]}C${root[0]} ${y + 60} ${x} ${root[1]} ${x} ${y + 6}`, 9, '#6B4526', .85, ease(prog(t, .3 + i * .3, 1.4 + i * .3)));
+  });
+  spots.forEach(([n, x, y, dir, s], i) => {
+    pop(prog(tc, .9 + i * .45, 1.4 + i * .45), x, y, () => {
+      const sp = SPECIES[n];
+      let q = stand(sp, 0);
+      if (n === 'ape') q = PO({ px: -90, py: 700, lean: 60, nax: -100, fax: -40, nwx: 130, nwy: 830, fwx: 180, fwy: 822 });
+      if (n === 'habilis') q = stand(sp, 0, { lean: 18 });
+      g.save(); g.translate(x, y); g.scale(s * dir, s); g.translate(0, -GY);
+      human(sp, q, { flat: '#2F4C5C' }); g.restore();
+    });
+  });
+  const k = prog(t, .15, .8);
+  pop(k, 960, 180, () => {
+    handBox(360, 70, 1200, 220);
+    text('How We Became Human', 960, 210, 124, { align: 'center' });
+    brush('M520 248C760 232 1100 268 1400 238', 10, HAIR, 1, prog(t, .7, 1.5));
+  });
+}
+
+const APE_POSE = PO({ px: 440, py: 700, lean: 60, nax: 430, fax: 505, nwx: 665, nwy: 830, fwx: 725, fwy: 822 });
+function scene2(t, tc) {
+  sky(t);
+  fill('M200 906C330 880 720 882 840 908C700 935 340 934 200 906Z', '#4F622B', .5);
+  const up = PO({ ...APE_POSE, px: 432, py: 690, lean: 55, hr: -10, brow: 7 });
+  const q = alive(keys(tc, [[5, APE_POSE], [7.3, APE_POSE], [7.6, { ...APE_POSE, py: 712 }], [8.1, up], [9.6, up], [10.3, APE_POSE]]), tc);
+  q.lx = tc > 8 && tc < 9.6 ? 2 : 0;
+  human(SPECIES.ape, q);
+  card(t, 5.4, 'Shared ancestor', 'an ape-like animal in Africa', '~7 million years ago');
+  const d0 = said(1, .45);
+  pop(prog(t, 6.2, 6.6), 1420, 520, () => handBox(1010, 290, 850, 570, '#F8E9C2'));
+  brush('M1420 830C1426 780 1416 720 1420 660', 16, '#6B4526', 1, prog(t, 6.5, 7.2));
+  brush('M1420 664C1400 580 1270 600 1220 485', 16, HAIR, 1, prog(t, d0, d0 + 1));
+  brush('M1420 664C1440 580 1570 600 1620 485', 16, '#5B5570', 1, prog(t, d0, d0 + 1));
+  pop(prog(t, 6.8, 7.2), 1420, 700, () => { inked(blob(1420, 668, 22, 22), CREAM, 5); text('the split', 1455, 745, 40); });
+  pop(prog(t, d0 + .8, d0 + 1.2), 1220, 420, () => { miniHead('sapiens', 1205, 420, .55); text('Humans', 1220, 345, 58, { align: 'center' }); });
+  pop(prog(t, d0 + 1.2, d0 + 1.6), 1620, 420, () => { miniHead('ape', 1605, 430, .55); text('Chimpanzees', 1650, 345, 58, { align: 'center' }); });
+  pop(prog(t, d0 + 2, d0 + 2.4), 1420, 900, () => text('We did not come from chimps: we are cousins!', 1435, 910, 40, { align: 'center', stroke: CREAM }));
+}
+function miniHead(name, x, y, s) {
+  const sp = SPECIES[name], H = HEADS[name];
+  const q = PO({ lean: 15 });
+  const b = { H, hf: d => stamp(d, V(970, 380), V(x, y), 0, s) };
+  const d = [...b.hf(H.seg), ['Q', b.hf('M930 500')[0][1], b.hf(H.seg)[0][1]], ['Z']];
+  clipFill(d, sp.base, H.face ? [[b.hf(H.face), SKIN]] : [[b.hf(H.hair), HAIR]]);
+  brush(d, 5);
+  g.save(); face(sp, b, q); g.restore();
+}
+
+function footprints(x0, d, S) {
+  for (let off of [0, .5]) for (let n = 0; n < 6; n++) {
+    const px = x0 + S * (n + .3 - off);
+    if (px < x0 + d - S * .45) fill(blob(px + 26, GY + (off ? -5 : 3), 46, 7), '#56682F', .4);
+  }
+}
+function scene3(t, tc) {
+  sky(t);
+  const sp = SPECIES.australo, S = sp.stride, total = S * 2.55, x0 = 880 - total;
+  const k = prog(tc, 13, 16.6);                 // steady walk that eases to a stop
+  const dist = total * clamp(k < .8 ? k / .9 : 1 - (1 - k) * (1 - k) / .36);
+  footprints(x0, dist, S);
+  let q = walk(sp, x0, dist);
+  if (tc > 16.6) { const w = walk(sp, x0, total); q = keys(tc, [[16.6, w], [17.1, { ...w, py: w.py + 7, hr: 5 }], [17.6, { ...w, hr: -2 }], [18, w]]); }
+  q = alive(q, tc);
+  fill(blob((q.nax + q.fax) / 2 + 30, GY + 1, 150, 14), '#4F622B', .45);
+  const sk = human(sp, q);
+  card(t, 15, 'Australopithecus', '“Lucy’s kind”', '~3 million years ago');
+  const h = said(2, .55), l = said(2, .76);
+  if (t > h) {
+    const cx = sk.pel.x - 6, cy = sk.pel.y + 2;
+    g.save(); g.globalAlpha = prog(t, h, h + .3);
+    line(blob(cx, cy, 70, 58, .09), CREAM, 7, [18, 14], -t * 20); g.restore();
+    callout(t, h, 230, 430, 350, ['Hips built', 'for upright steps'], [595, 490], [700, 480], [cx - 80, cy - 16]);
+  }
+  callout(t, l, 1330, 610, 390, ['Walking on', 'two legs'], [1318, 690], [1190, 690], [(sk.f.knee.x + sk.f.ankle.x) / 2 + 50, (sk.f.knee.y + sk.f.ankle.y) / 2]);
+}
+
+const SIT = PO({ px: 620, py: 802, lean: 22, nax: 765, fax: 830, nwx: 850, nwy: 670, fwx: 855, fwy: 735, hr: 10, ly: 3 });
+const HITS = [22.3, 23.5, 24.7];
+function scene4(t, tc) {
+  sky(t);
+  fill('M420 910C560 875 900 885 1010 912C860 945 540 940 420 910Z', '#4F622B', .5);
+  const raise = { ...SIT, nwx: 735, nwy: 515, lean: 16, hr: 4, brow: 6 };
+  const hit = { ...SIT, nwx: 845, nwy: 735, lean: 27, hr: 15 };
+  const list = [[21, SIT]];
+  HITS.forEach(h => list.push([h - .75, SIT], [h - .25, raise], [h - .08, raise], [h, hit], [h + .1, { ...hit, nwy: 722 }], [h + .35, SIT]));
+  list.push([25.4, SIT], [26, { ...SIT, nwx: 780, nwy: 690, hr: 2, ly: 0, brow: 8, lx: 2 }]);
+  const q = alive(keys(tc, list), tc);
+  q.open = tc > 24.8 && tc < 25.5;
+  // anvil rock
+  rock(930, 905, .75);
+  const sk = skeleton(SPECIES.habilis, q);
+  const core = add(sk.f.wrist, V(42, 30));
+  human(SPECIES.habilis, q);
+  stone(core.x, core.y, 1.05);
+  const du = unit(sk.n.wrist.x - sk.n.elbow.x, sk.n.wrist.y - sk.n.elbow.y), hm = add(sk.n.wrist, du, 46);
+  inked(blob(hm.x, hm.y, 38, 31, .1), '#85809F', 5);
+  brush(`M${hm.x - 6} ${hm.y - 8}Q${hm.x + 22} ${hm.y - 4} ${hm.x + 26} ${hm.y + 18}`, 4);
+  HITS.forEach(h => {
+    const k = prog(tc, h, h + .28);
+    if (k > 0 && k < 1) for (let i = 0; i < 7; i++) {
+      const a = -2.9 + i * .47, r = 45 + k * 60, c = V(core.x + 10, core.y - 16);
+      brush([['M', add(c, V(Math.cos(a), Math.sin(a)), r)], ['L', add(c, V(Math.cos(a), Math.sin(a)), r + 30)]], 5);
+    }
+  });
+  if (tc > 24.7) { const k = prog(tc, 24.7, 25.15); flake(lerp(core.x + 20, 1085, k), lerp(core.y, 898, k * k) - Math.sin(k * Math.PI) * 90, .2, k * 3.6); }
+  card(t, 21.4, 'Early Homo', 'the first stone toolmakers we link to humans', '~2.4 million years ago', { w: 800, size: 74 });
+  const z = 25.3;
+  if (t > z) {
+    brush([['M', V(1085, 870)], ['Q', V(1090, 700), V(1210, 620)]], 4, INK, .8, prog(t, z, z + .3));
+    pop(prog(t, z + .2, z + .65), 1470, 500, () => {
+      inked(blob(1470, 500, 320, 300, .03), '#F8E9C2', 10);
+      flake(1455, 500, 2.5, -.15);
+      text('CLOSE-UP', 1470, 265, 38, { align: 'center' });
+    });
+    const a = Math.max(z + .7, said(3, .55));
+    callout(t, a, 1500, 720, 300, ['Sharp edge!'], [1640, 712], [1720, 640], [1590, 540]);
+    callout(t, said(3, .7), 870, 300, 340, ['Cuts meat'], null);
+    callout(t, said(3, .87), 1330, 850, 340, ['Cracks bones'], null);
+  }
+}
+function stone(x, y, s) {
+  at(x, y, s, () => {
+    inked('M-44 6C-46 -20 -22 -38 4 -34L30 -20L46 4C38 26 14 36 -12 32C-30 30 -42 20 -44 6Z', '#9C98B3', 5);
+    fill('M4 -34L30 -20L46 4C30 8 14 4 8 -6Z', '#B8B4C9');
+    brush('M4 -34L8 -6L46 4M8 -6L-10 30', 3);
+  });
+}
+function flake(x, y, s, r) {
+  g.save(); g.translate(x, y); g.rotate(r); g.scale(s, s);
+  const d = 'M-78 8C-60 -34 -14 -58 36 -40L84 -4C52 12 38 34 0 38C-28 42 -62 34 -78 8Z';
+  fill(d, '#85809F');
+  fill('M-78 8C-60 -34 -14 -58 36 -40C6 -24 -8 -6 -12 10C-32 2 -56 4 -78 8Z', '#B8B4C9');
+  brush(d, 6 / Math.sqrt(s));
+  brush('M36 -40C6 -24 -8 -6 -12 10C-32 2 -56 4 -78 8', 3 / Math.sqrt(s));
+  brush('M-12 10L2 37M46 -22L20 -6M62 -8L44 8', 2.5 / Math.sqrt(s));
+  g.restore();
+}
+
+const ROUTE = [[560, 800], [760, 700], [880, 520], [1080, 505], [1320, 600], [1560, 575], [1800, 690]];
+const routeY = x => {
+  for (let i = 1; i < ROUTE.length; i++) if (x <= ROUTE[i][0]) return lerp(ROUTE[i - 1][1], ROUTE[i][1], ease((x - ROUTE[i - 1][0]) / (ROUTE[i][0] - ROUTE[i - 1][0])));
+  return ROUTE.at(-1)[1];
+};
+function mapBg() {
+  return offscreen(W, H, () => {
+    seed = 99;
+    rect(0, 0, W, H, gradient(0, H, ['#5FAECB', '#9FD3E3']));
+    const land = [
+      'M250 430C290 370 420 355 540 385C620 372 700 380 770 410C790 470 820 520 880 560C950 565 960 590 920 620C880 650 850 700 840 760C810 850 760 940 700 960C640 970 630 890 610 820C600 760 540 730 560 690C520 640 450 660 380 650C300 640 230 560 230 500C225 470 235 445 250 430Z',
+      'M300 250C340 190 420 180 470 215C520 150 640 160 700 140C860 90 1100 130 1260 105C1450 80 1700 110 1830 190C1880 240 1800 300 1740 290C1780 370 1700 420 1680 480C1640 540 1590 520 1570 590C1550 660 1500 650 1490 590C1470 530 1430 560 1400 580C1370 670 1330 750 1300 700C1270 620 1240 580 1180 560C1130 580 1100 600 1070 590C1030 660 940 660 890 600C860 560 830 510 800 450C830 420 850 400 830 385C780 380 720 370 680 345C620 370 560 300 520 340C480 380 440 330 420 320C370 340 320 330 300 250Z',
+      'M1500 690C1540 675 1580 700 1600 730C1570 745 1520 725 1500 690Z', 'M1630 740C1690 725 1770 740 1790 760C1730 775 1660 770 1630 740Z'
+    ];
+    land.forEach(d => {
+      line(d, '#D7EDEC', 24); fill(d, '#C9C27C'); brush(d, 6, '#3B3A1F');
+    });
+    fill('M300 440C420 410 640 420 750 440C700 490 560 480 460 500C380 505 310 480 300 440Z', '#DDBE72');
+    for (let i = 0; i < 60; i++) { const x = rnd(330, 1600), y = rnd(170, 640); if (g.isPointInPath(p2d(land[0]), x, y) || g.isPointInPath(p2d(land[1]), x, y)) tuft(x, y, .45); }
+    text('AFRICA', 410, 580, 72, { alpha: .75 });
+    text('EUROPE', 540, 270, 56, { alpha: .6 });
+    text('ASIA', 1260, 300, 72, { alpha: .7 });
+    texture(.6);
+  });
+}
+function scene5(t, tc) {
+  if (t < 33.6) mapScene(t, tc); else fireScene(t, tc);
+}
+function mapScene(t, tc) {
+  g.drawImage(BG.map, 0, 0);
+  const sp = SPECIES.erectus, s = .34, x0 = 680, x = x0 + 820 * prog(tc, 29.3, 33.5);
+  const pts = []; for (let i = x0; i <= x + 1; i += 20) pts.push(V(i, routeY(i) + 4));
+  if (pts.length > 1) line(smooth(pts, false), '#A8441A', 9, [22, 18]);
+  inked(blob(x0, routeY(x0) + 4, 16, 13), HAIR, 4);
+  const gl = lx => (routeY(x0 + lx * s) - 700) / s + GY;   // route height in the walker's local space
+  const q = alive(walk(sp, 0, (x - x0) / s, gl), tc);
+  g.save(); g.translate(x0, 700); g.scale(s, s); g.translate(0, -GY); human(sp, q); g.restore();
+  card(t, 29.4, 'Homo erectus', 'walked far beyond Africa', '~2 million years ago', { y: 690, x: 1200, w: 640 });
+  callout(t, said(4, .24), 1000, 160, 460, ['Out of Africa!'], [1000, 250], [850, 300], [850, 470]);
+}
+function flame(x, y, s, f) {
+  const layer = (w, h, c, ph, ink) => {
+    const a = Math.sin(f * 2.3 + ph) * 18, b = Math.sin(f * 3.7 + ph * 2) * 14;
+    const d = `M${x - w} ${y}C${x - w * 1.15} ${y - h * .4} ${x - w * .5 + b} ${y - h * .45} ${x - w * .62 + a} ${y - h * .76}C${x - w * .2} ${y - h * .55} ${x - w * .3 + b} ${y - h * .8} ${x + a} ${y - h}C${x + w * .1} ${y - h * .7} ${x + w * .5 + b} ${y - h * .65} ${x + w * .65 - a} ${y - h * .8}C${x + w * .5} ${y - h * .5} ${x + w * 1.2} ${y - h * .4} ${x + w} ${y}C${x + w * .5} ${y + 30} ${x - w * .5} ${y + 30} ${x - w} ${y}Z`;
+    fill(d, c); if (ink) brush(d, 5);
+  };
+  layer(100 * s, 260 * s, '#D9461F', 0, true); layer(70 * s, 185 * s, HAIR, 1.7); layer(40 * s, 110 * s, '#FFD23F', 3.1);
+}
+function fireScene(t, tc) {
+  sky(t);
+  rect(0, 0, W, H, 'rgba(45,30,90,.42)');
+  const sp = SPECIES.erectus, f = Math.floor(t * 12);
+  const glow = g.createRadialGradient(1150, 830, 30, 1150, 830, 620);
+  glow.addColorStop(0, 'rgba(255,170,50,.55)'); glow.addColorStop(1, 'rgba(255,170,50,0)');
+  rect(0, 0, W, H, glow);
+  fill('M560 910C700 878 960 885 1040 912C880 945 660 940 560 910Z', '#2D3318', .5);
+  const base = PO({ px: 740, py: 790, lean: 24, nax: 870, fax: 930, nwx: 975, nwy: 690, fwx: 1000, fwy: 665, hr: 3 });
+  const rub = { ...base, nwx: 985, nwy: 668, fwx: 985, fwy: 690 };
+  const happy = { ...base, lean: 14, hr: -6, brow: 8 };
+  const q = alive(keys(tc, [[33.6, base], [34.6, base], [35, rub], [35.3, base], [35.6, rub], [36, base], [36.8, happy], [38, happy]]), tc);
+  human(sp, q);
+  inked('M1030 905C1070 870 1140 910 1280 868C1295 885 1290 900 1275 905C1180 935 1100 915 1045 935C1030 928 1025 915 1030 905Z', '#7A4B2A', 5);
+  flame(1155, 890, 1, f);
+  inked('M1028 872C1042 858 1055 862 1072 872C1140 905 1200 905 1270 940C1272 955 1260 962 1248 958C1180 930 1100 915 1038 898C1026 892 1022 880 1028 872Z', '#8A5A33', 5);
+  for (let i = 0; i < 8; i++) { const u = (t * .6 + i * .137) % 1; fill(blob(1155 + Math.sin(i * 9 + u * 5) * 70, 660 - u * 260, 5, 7), '#FFD23F', 1 - u); }
+  [[1025, 940], [1100, 962], [1200, 962], [1285, 938]].forEach(([x, y], i) => inked(blob(x, y - 8, 44, 24 + i % 2 * 5, .1), '#9C98B3', 4));
+  card(t, 33.9, 'Using fire', 'learned slowly, over a very long time', 'Homo erectus and later humans', { w: 700 });
+  callout(t, said(4, .76), 1420, 500, 390, ['Warmth, light,', 'cooked food'], [1410, 590], [1330, 560], [1250, 700]);
+}
+
+function brain(x, y, s, color) {
+  at(x, y, s, () => {
+    const d = 'M-92 22C-118 2 -108 -38 -76 -44C-72 -76 -32 -84 -10 -68C10 -90 56 -84 64 -60C98 -62 118 -26 100 -4C116 22 92 50 62 42C52 58 28 56 20 44C0 58 -30 52 -36 36C-60 48 -88 42 -92 22Z';
+    inked(d, color, 6 / s);
+    ['M-70 -20C-44 -40 -40 -4 -14 -20', 'M-20 -52C0 -36 -8 -14 18 -6C40 0 20 20 44 24', 'M40 -56C32 -36 58 -30 74 -36', 'M-78 14C-56 2 -48 26 -24 8', 'M62 4C74 -8 88 8 98 2'].forEach(l => brush(l, 3.5 / s));
+  });
+}
+function scene6(t, tc) {
+  sky(t);
+  const sp = SPECIES.sapiens;
+  fill(blob(820, GY + 2, 150, 13), '#4F622B', .45);
+  const a = stand(sp, 590);
+  const wave = { ...a, nwx: 815, nwy: 300, brow: 6, hr: -5 };
+  const point = { ...a, nwx: 790, nwy: 420, hr: -3, brow: 8, lx: 3 };
+  const q = alive(keys(tc, [[38, a], [39, a], [39.25, { ...a, nwy: a.nwy + 18, hr: 4 }], [39.8, wave], [40.1, { ...wave, nwx: 865 }], [40.4, wave], [40.7, { ...wave, nwx: 865 }], [41, wave], [41.8, a], [42.8, a], [43.4, point], [46, point]]), tc);
+  g.save(); g.translate(780, GY); g.scale(.82, .82); g.translate(-590, -GY); human(sp, q); g.restore();
+  card(t, 38.5, 'Homo sapiens', 'our species, first found in Africa', '~300,000 years ago');
+  const k = said(5, .72);
+  pop(prog(t, k, k + .45), 1430, 500, () => {
+    handBox(990, 230, 870, 560, '#F8E9C2');
+    text('Brain size', 1425, 315, 70, { align: 'center' });
+    brain(1190, 510, .92, '#C8A2B8');
+    brain(1600, 500, 1.45, '#E79BA8');
+    text('Australopithecus', 1190, 670, 40, { align: 'center' });
+    text('about 450 cm³', 1190, 720, 40, { align: 'center' });
+    text('Homo sapiens', 1600, 670, 40, { align: 'center' });
+    text('about 1,350 cm³', 1600, 720, 40, { align: 'center', color: '#A8441A' });
+  });
+  callout(t, k + .8, 1230, 825, 390, ['About 3× bigger!'], [1640, 850], [1760, 810], [1700, 650]);
+}
+
+/* ---- scene 7: four moments, camera pans ---- */
+function tag(t, t0, title, sub2) {
+  pop(prog(t, t0, t0 + .35), 370, 140, () => {
+    handBox(60, 56, 620, 170);
+    text(title, 370, 138, 80, { align: 'center' });
+    text(sub2, 370, 196, 42, { align: 'center', color: '#A8441A' });
+  });
+}
+function cave(t, tc) {
+  rect(0, 0, W, H, gradient(0, H, ['#7A5138', '#A77448', '#6A452F']));
+  fill('M160 190C500 90 1300 120 1760 220C1850 420 1800 720 1680 830C1200 880 500 860 230 800C120 620 90 340 160 190Z', '#C9955C');
+  brush('M160 190C500 90 1300 120 1760 220M230 800C500 860 1200 880 1680 830', 7, '#3A2416', .8);
+  const bison = 'M-170 40C-190 -10 -150 -60 -100 -62C-80 -120 10 -130 50 -80C90 -70 120 -60 140 -30L170 -48L162 -16C190 0 184 40 150 44L130 30C110 40 90 40 80 36L84 110L62 112L50 46C10 54 -40 52 -70 44L-84 112L-106 110L-108 36C-130 30 -150 30 -160 20L-190 74Z';
+  [[1250, 420, 1.3, '#7C2D18', 46], [1520, 620, .75, '#3A1F14', 46.4]].forEach(([x, y, s, c, t0]) => {
+    const k = prog(t, t0, t0 + 1.1);
+    at(x, y, s, () => { if (k > .6) fill(bison, c, (k - .6) * 2); brush(bison, 9, '#4A1C0E', 1, k); });
+  });
+  at(470, 380, 1, () => {
+    fill(blob(0, 0, 110, 120, .15), '#8E3A1E', .8 * prog(t, 46.5, 47));
+    g.save(); g.scale(2.2, 2.2); g.translate(-784, -705); fill(HAND + 'Z', '#E3B77B', prog(t, 46.7, 47)); g.restore();
+  });
+  fill('M0 870C500 840 1400 900 1920 860L1920 1080L0 1080Z', '#5A3B28'); brush('M0 870C500 840 1400 900 1920 860', 6);
+  const sp = SPECIES.sapiens, a = stand(sp, 850, { nwx: 1080, nwy: 500, fwx: 950, fwy: 640, brow: 5 });
+  const q = alive(keys((tc * 1.5) % 1, [[0, a], [.5, { ...a, nwx: 1100, nwy: 450 }], [1, a]]), tc);
+  human(sp, q);
+  texture(.5);
+  tag(t, 46.1, 'Art', 'cave paintings, 40,000+ years ago');
+}
+function wheat(x, y, s, sway) {
+  at(x, y, s, () => {
+    brush(`M0 0Q${sway} -50 ${sway * 2} -105`, 4, '#7A5A12');
+    for (let i = 0; i < 4; i++) for (const d of [-1, 1]) fill(blob(sway * 2 + d * 9, -100 - i * 17, 7, 13), '#E7BE3C');
+    fill(blob(sway * 2, -170, 7, 15), '#E7BE3C');
+  });
+}
+function farm(t, tc) {
+  sky(t);
+  fill('M0 700C500 660 1300 710 1920 670L1920 1080L0 1080Z', '#B89A4A');
+  for (let i = -5; i <= 5; i++) brush(`M${960 + i * 70} 705Q${960 + i * 200} 850 ${960 + i * 390} 1080`, 5, '#6E5524', .6);
+  for (let x = 60; x < 1900; x += 62) wheat(x, 790 + (x % 3) * 7, .7, Math.sin(t * 2 + x) * 6);
+  inked('M1430 700L1432 560L1425 570L1560 470L1700 565L1690 565L1694 705C1600 715 1500 710 1430 700Z', '#C77B4A', 5);
+  inked('M1425 572L1560 462L1704 568C1650 580 1600 530 1560 505C1520 535 1470 575 1425 572Z', '#8A4A2C', 5);
+  inked('M1535 705L1536 625C1550 605 1580 608 1590 626L1592 706Z', '#4A2C1C', 4);
+  const sp = SPECIES.sapiens;
+  const up = stand(sp, 850, { lean: 6, nwx: 1030, nwy: 450, fwx: 985, fwy: 500 });
+  const down = stand(sp, 850, { lean: 34, nwx: 1085, nwy: 670, fwx: 1035, fwy: 640, hr: 10 });
+  const q = alive(keys((tc * 1.3) % 1, [[0, up], [.3, up], [.55, down], [.7, down], [1, up]]), tc);
+  const sk = skeleton(sp, q), h = mix(sk.n.wrist, sk.f.wrist, .5);
+  const u = unit(sk.n.wrist.x - sk.f.wrist.x + 90, sk.n.wrist.y - sk.f.wrist.y + 60), end = add(h, u, 190);
+  brush([['M', add(h, u, -70)], ['L', end]], 20, '#7A4B2A');
+  inked(stamp('M0 0L60 -8C70 20 60 50 46 60C30 40 10 30 -10 22Z', V(0, 0), end, Math.atan2(u.y, u.x) - .6), '#85809F', 5);
+  human(sp, q);
+  for (let x = 30; x < 1900; x += 105) if (x < 600 || x > 1250) wheat(x, 940, 1.1, Math.sin(t * 2.4 + x) * 8);
+  texture(.35);
+  tag(t, 47.8, 'Farming', 'about 12,000 years ago');
+}
+function city(t, tc) {
+  sky(t);
+  seed = 41;
+  for (let x = 20, i = 0; x < 1900; i++) {
+    const w = rnd(130, 210), h = rnd(220, 520), y = 800 - h, grow = ease(prog(t, 49.3 + i * .05, 50 + i * .05));
+    at(0, 0, 1, () => {
+      const yy = 800 - h * grow;
+      const d = poly([V(x + 6, yy), V(x + w - 4, yy + 8), V(x + w, 800), V(x, 800)]);
+      fill(d, ['#9C98B3', '#C9856A', '#E2C27A', '#7FA0B0'][i % 4]); brush(d, 4, '#2D2A3A');
+      for (let wy = yy + 30; wy < 740; wy += 66) for (let wx = x + 24; wx < x + w - 40; wx += 54) inked(poly([V(wx, wy), V(wx + 25, wy + 2), V(wx + 24, wy + 34), V(wx + 1, wy + 33)]), '#FFF3D1', 2.5);
+    });
+    x += w + rnd(4, 24);
+  }
+  fill('M0 790C500 778 1400 802 1920 786L1920 1080L0 1080Z', '#A9A397'); brush('M0 790C500 778 1400 802 1920 786', 5);
+  brush('M0 935C500 925 1400 948 1920 930', 6, '#5E594F');
+  const sp = SPECIES.modern, d = clamp(tc - 49.2, 0, 2.4) * 250;
+  human(sp, alive(walk(sp, 620, d), tc));
+  texture(.35);
+  tag(t, 49.5, 'Cities', 'thousands of years ago');
+}
+function moon(t) {
+  rect(0, 0, W, H, gradient(0, H, ['#171B3D', '#2F4A72', '#4B7593']));
+  seed = 17;
+  for (let i = 0; i < 90; i++) fill(blob(rnd(0, W), rnd(0, 850), rnd(2, 5), rnd(2, 5)), '#FFF6DF', .55 + .45 * Math.sin(t * 3 + i));
+  inked(blob(1420, 330, 220, 215, .02), '#D8D6CC', 7);
+  [[1350, 270, 52, 42], [1500, 380, 38, 34], [1380, 430, 24, 20], [1490, 240, 20, 18]].forEach(([x, y, a, b]) => { fill(blob(x, y, a, b, .1), '#B3B0AE'); brush(blob(x, y, a, b, .1), 3, '#56545C'); });
+  fill('M0 900C400 840 800 930 1200 880C1500 850 1750 900 1920 870L1920 1080L0 1080Z', '#26402F');
+  const k = prog(t, 50.9, 53.1), x = lerp(520, 1180, k * k * .5 + k * .5), y = lerp(810, 400, k) + Math.sin(k * 3) * -40;
+  for (let i = 0; i < 14; i++) { const u = i / 14, kk = k - u * .25; if (kk > 0) fill(blob(lerp(520, 1180, kk * kk * .5 + kk * .5), lerp(810, 400, kk) - Math.sin(kk * 3) * 40 + 120, 20 + u * 50, 18 + u * 42), '#E4EFE9', .55 * (1 - u)); }
+  g.save(); g.translate(x, y); g.rotate(lerp(.15, 1, k));
+  g.save(); g.translate(0, 105); g.scale(1, -1); flame(0, 0, .55, Math.floor(t * 12)); g.restore();
+  inked('M-48 30C-90 45 -98 90 -90 120L-40 90Z', '#D9461F', 6); inked('M48 30C90 45 98 90 90 120L40 90Z', '#D9461F', 6);
+  inked('M0 -190C48 -150 70 -70 60 20C56 60 48 90 40 105C10 114 -10 114 -40 105C-48 90 -56 60 -60 20C-70 -70 -48 -150 0 -190Z', '#F4EFDF', 7);
+  fill('M0 -190C26 -168 42 -140 50 -112C20 -100 -20 -100 -50 -112C-42 -140 -26 -168 0 -190Z', '#D9461F');
+  brush('M-50 -112C-20 -100 20 -100 50 -112', 5);
+  inked(blob(0, -40, 27, 29, .02), '#9FD3E3', 7);
+  g.restore();
+  texture(.45);
+  tag(t, 51.2, 'The Moon', 'first landing: 1969');
+}
+function pan(k, a, b) {
+  g.save(); g.translate(-k * W, 0); a(); g.restore();
+  g.save(); g.translate((1 - k) * W, 0); b(); g.restore();
+}
+function scene7(t, tc) {
+  const list = [cave, farm, city, moon], cuts = [47.7, 49.3, 50.9];
+  for (let i = 0; i < 3; i++) {
+    if (t > cuts[i] - .2 && t < cuts[i] + .2) return pan(ease(prog(t, cuts[i] - .2, cuts[i] + .2)), () => clipped(() => list[i](t, tc)), () => clipped(() => list[i + 1](t, tc)));
+  }
+  list[cuts.filter(c => t >= c).length](t, tc);
+}
+function clipped(fn) { g.save(); g.beginPath(); g.rect(0, 0, W, H); g.clip(); fn(); g.restore(); }
+
+/* ---- scene 8 ---- */
+function lying(t, tc) {
+  sky(t, 'fence');
+  const sp = SPECIES.modern;
+  const s0 = stand(sp, 830, { hr: -3 });
+  const stretch = { ...s0, lean: -2, nwx: 800, nwy: 250, fwx: 960, fwy: 250, brow: 8, hr: -10 };
+  const kneel = PO({ px: 780, py: 735, lean: 38, nax: 640, nay: 868, nr: 115, fax: 690, fay: 862, fr: 110, nwx: 1020, nwy: 800, fwx: 1050, fwy: 780 });
+  const prone = PO({ px: 730, py: 852, lean: 68, nax: 405, nay: 865, nr: 165, fax: 455, fay: 840, fr: 170, nwx: 1070, nwy: 868, fwx: 1030, fwy: 820, hr: -12, brow: 4 });
+  prone.nwx = 1010; prone.nwy = 830;
+  const q = alive(keys(tc, [[53, s0], [53.35, s0], [53.8, stretch], [54.2, kneel], [54.4, kneel], [55.1, { ...prone, py: 860, hr: 2 }], [55.45, prone]]), tc);
+  fill(blob(lerp(860, 760, prog(tc, 53.8, 55)), GY + 8, lerp(150, 450, prog(tc, 53.8, 55)), 20), '#4F622B', .45);
+  human(sp, q);
+  card(t, 53.3, 'Modern human', 'that’s us', 'Today');
+}
+function closeup(t, tc) {
+  sky(t, 'fence');
+  const br = Math.round(Math.sin(tc * 2.2) * 5), happy = ease(prog(tc, said(7, .68), said(7, .68) + .25));
+  fill('M250 1080C330 900 600 870 960 880C1350 870 1600 910 1700 1080Z', '#4F622B', .5);
+  g.save(); g.translate(0, br + (1 - backOut(prog(tc, 55.9, 56.5))) * 60);
+  // shoulders
+  inked('M560 900C540 700 660 640 780 700L1150 700C1270 640 1390 710 1370 900C1100 950 820 950 560 900Z', '#3E9C93', 9);
+  // ears
+  for (const [d, i] of [['M665 455C590 410 560 500 600 560C625 600 665 600 690 580Z', 'M650 480C610 470 605 530 645 555'], ['M1255 455C1330 410 1360 500 1320 560C1295 600 1255 600 1230 580Z', 'M1270 480C1310 470 1315 530 1275 555']]) { inked(d, SKIN, 8); brush(i, 5); }
+  const head = 'M670 390C680 230 820 170 960 175C1120 170 1245 250 1250 395C1255 470 1245 540 1265 610C1270 730 1130 815 960 815C790 815 650 730 655 610C672 540 665 470 670 390Z';
+  inked(head, SKIN, 11);
+  inked('M668 440C625 300 700 190 830 165C850 105 1000 80 1075 135C1050 135 1035 145 1030 155C1150 150 1270 260 1252 440C1225 400 1225 340 1190 315C1100 335 1010 320 960 260C920 320 800 350 720 330C695 360 690 400 668 440Z', HAIR, 10);
+  brush('M860 210C900 180 960 165 1010 175M790 270C830 260 880 235 905 205', 5);
+  const blink = [56.9, 58.5, 59.6].some(b => tc >= b && tc < b + .17);
+  for (const x of [840, 1080]) {
+    if (blink) brush(`M${x - 62} 492C${x - 30} 525 ${x + 30} 525 ${x + 62} 490`, 11);
+    else {
+      inked(`M${x - 58} 488C${x - 62} 428 ${x - 25} 405 ${x + 5} 408C${x + 50} 408 ${x + 66} 450 ${x + 60} 490C${x + 50} 545 ${x - 48} 548 ${x - 58} 488Z`, '#FFF6DF', 8);
+      fill(blob(x, 486, 30, 36, .03), INK); fill(blob(x + 11, 472, 10, 11), '#FFF6DF'); fill(blob(x - 9, 500, 5, 5), '#FFF6DF');
+    }
+    const s = x < 960 ? 1 : -1, lift = happy * (x > 960 ? 24 : 10);
+    inked(`M${x - 72 * s} ${400 - lift}C${x - 45 * s} ${355 - lift} ${x + 20 * s} ${350 - lift} ${x + 62 * s} ${378 - lift}C${x + 72 * s} ${392 - lift} ${x + 58 * s} ${402 - lift} ${x + 45 * s} ${394 - lift}C${x + 5 * s} ${376 - lift} ${x - 30 * s} ${382 - lift} ${x - 60 * s} ${414 - lift}C${x - 74 * s} ${420 - lift} ${x - 80 * s} ${412 - lift} ${x - 72 * s} ${400 - lift}Z`, '#A94A1E', 6);
+  }
+  fill('M915 555C935 530 1000 530 1012 562C1018 592 985 615 955 610C925 605 900 578 915 555Z', INK);
+  fill('M935 548C952 540 975 542 988 550C970 552 952 552 935 548Z', '#FFF6DF', .75);
+  if (happy > .5) {
+    inked('M850 640C920 665 1010 665 1075 636C1065 715 1015 745 965 745C910 745 862 712 850 640Z', '#6B1F14', 8);
+    fill('M915 718C940 695 1000 695 1018 720C990 745 945 745 915 718Z', '#D9605A');
+  } else brush('M855 650C900 705 1020 708 1070 646', 11);
+  brush('M835 632Q850 640 852 662M1090 628Q1076 638 1074 658', 6);
+  fill(blob(745, 610, 45, 24), '#D9662A', .5); fill(blob(1180, 610, 45, 24), '#D9662A', .5);
+  // folded arms and hands under the chin
+  inked('M520 960C540 860 650 820 760 800L1040 860L1010 960C850 990 620 1000 520 960Z', SKIN, 9);
+  inked('M1400 960C1390 850 1270 815 1160 795L870 855L910 955C1100 995 1330 995 1400 960Z', SKIN, 9);
+  inked('M730 815C780 755 880 745 960 790C1010 800 1050 815 1060 840C1068 865 1040 872 1020 862C1042 884 1030 912 995 900C1005 925 980 940 950 925C930 945 890 935 870 915C820 905 750 870 730 815Z', SKIN, 8);
+  inked('M1190 812C1150 750 1040 748 975 788C920 800 872 820 866 846C860 875 892 880 915 866C892 892 908 920 942 905C934 934 965 946 995 928C1020 948 1060 935 1075 915C1130 905 1180 870 1190 812Z', SKIN, 8);
+  brush('M915 866Q945 850 975 842M942 905Q968 888 998 878M995 928Q1015 912 1040 902', 5);
+  inked('M505 965C500 900 550 850 620 838C650 880 655 930 640 985C590 990 540 985 505 965Z', '#3E9C93', 8);
+  inked('M1415 965C1420 900 1370 848 1300 835C1270 878 1265 930 1280 985C1330 990 1380 985 1415 965Z', '#3E9C93', 8);
+  g.restore();
+  callout(t, said(7, .22), 80, 130, 470, ['Still evolving!'], [330, 230], [360, 420], [600, 500]);
+  callout(t, said(7, .72), 1420, 180, 380, ['Yes, you!'], [1600, 280], [1590, 450], [1340, 520]);
+}
+function scene8(t, tc) { if (t < 55.9) lying(t, tc); else closeup(t, tc); }
+
+/* ================= director ================= */
+function wipe(t, at_) {
+  const k = prog(t, at_ - .32, at_ + .32);
+  if (k <= 0 || k >= 1) return;
+  const x = lerp(-2500, 2100, k);
+  const d = `M${x} -30L${x + 2260} -30C${x + 2400} 250 ${x + 2180} 500 ${x + 2330} 700C${x + 2420} 850 ${x + 2250} 1000 ${x + 2300} 1110L${x} 1110C${x + 100} 850 ${x - 130} 700 ${x + 30} 500C${x + 130} 300 ${x - 90} 150 ${x} -30Z`;
+  inked(d, '#F8E9C2', 14);
+  g.save(); g.translate(-90, 0); brush(`M${x + 2260} -30C${x + 2400} 250 ${x + 2180} 500 ${x + 2330} 700C${x + 2420} 850 ${x + 2250} 1000 ${x + 2300} 1110`, 34, HAIR); g.restore();
+}
+const scenes = [scene1, scene2, scene3, scene4, scene5, scene6, scene7, scene8];
+function render(t) {
+  t = clamp(t, 0, 59.999);
+  const tc = Math.floor(t * 12 + 1e-6) / 12;             // characters on 12 poses per second
+  g.clearRect(0, 0, W, H);
+  const i = SCENE.findIndex((s, k) => t >= s && t < SCENE[k + 1]);
+  const run = (k, tt, cc) => clipped(() => scenes[k](tt, cc));
+  // camera pans between 2→3 and 5→6, wipes elsewhere
+  const panAt = [13, 38].find(b => Math.abs(t - b) < .4);
+  if (panAt) {
+    const n = SCENE.indexOf(panAt), k = ease(prog(t, panAt - .4, panAt + .4));
+    pan(k, () => run(n - 1, Math.min(t, panAt - .001), Math.min(tc, panAt - 1 / 12)), () => run(n, Math.max(t, panAt), Math.max(tc, panAt)));
+  } else run(i, t, tc);
+  timeline(t);
+  for (const b of [5, 21, 29, 33.6, 46, 53, 55.9]) wipe(t, b);
+  if (t > 59.5) rect(0, 0, W, H, `rgba(0,0,0,${prog(t, 59.5, 60)})`);
+}
+
+/* ================= audio ================= */
+let ac = null, t0 = 0, out, streamDest;
+const clips = [];
+function tone(bus, when, f, dur, type = 'triangle', vol = .2, slide) {
+  const o = ac.createOscillator(), a = ac.createGain();
+  o.type = type; o.frequency.setValueAtTime(f, when);
+  if (slide) o.frequency.exponentialRampToValueAtTime(slide, when + dur);
+  a.gain.setValueAtTime(0, when); a.gain.linearRampToValueAtTime(vol, when + .012); a.gain.exponentialRampToValueAtTime(.001, when + dur);
+  o.connect(a).connect(bus); o.start(when); o.stop(when + dur + .05);
+}
+let noiseBuf;
+function noise(bus, when, dur, freq, vol, type = 'bandpass', slide) {
+  const s = ac.createBufferSource(), f = ac.createBiquadFilter(), a = ac.createGain();
+  s.buffer = noiseBuf; s.loop = true; f.type = type; f.frequency.setValueAtTime(freq, when);
+  if (slide) f.frequency.exponentialRampToValueAtTime(slide, when + dur);
+  a.gain.setValueAtTime(0, when); a.gain.linearRampToValueAtTime(vol, when + Math.min(.08, dur * .3)); a.gain.exponentialRampToValueAtTime(.001, when + dur);
+  s.connect(f).connect(a).connect(bus); s.start(when); s.stop(when + dur + .05);
+}
+function score() {
+  const music = ac.createGain(), sfx = ac.createGain();
+  music.connect(out); sfx.connect(out); sfx.gain.value = .8;
+  const at_ = s => t0 + s, hz = n => 440 * Math.pow(2, (n - 69) / 12);
+  // music ducks under narration
+  music.gain.setValueAtTime(.75, t0);
+  LINES.forEach((_, i) => {
+    const a = SCENE[i] + .35, b = a + DUR[i];
+    music.gain.setValueAtTime(.75, at_(a - .25)); music.gain.linearRampToValueAtTime(.25, at_(a));
+    music.gain.setValueAtTime(.25, at_(b)); music.gain.linearRampToValueAtTime(.75, at_(b + .35));
+  });
+  music.gain.setValueAtTime(.75, at_(59)); music.gain.linearRampToValueAtTime(0, at_(60));
+  const beat = .5, chords = [[48, 64, 67, 72], [45, 64, 69, 72], [41, 65, 69, 72], [43, 62, 67, 71]];
+  const tune = [76, 0, 79, 76, 72, 74, 76, 0, 81, 0, 79, 76, 72, 0, 69, 0, 77, 76, 74, 72, 69, 0, 72, 0, 74, 0, 79, 74, 71, 72, 74, 0];
+  for (let i = 0; i * beat < 59.5; i++) {
+    const c = chords[Math.floor(i / 4) % 4], w = at_(i * beat);
+    tone(music, w, hz(i % 2 ? c[0] + 7 : c[0]), .35, 'triangle', .22);
+    c.slice(1).forEach((n, k) => tone(music, w + beat / 2 + k * .012, hz(n), .18, 'triangle', .055));
+    for (let h = 0; h < 2; h++) { const n = tune[(i * 2 + h) % 32]; if (n) tone(music, w + h * beat * .56, hz(n), .22, 'square', .028); }
+    noise(music, w + beat / 2, .05, 6000, .05, 'highpass');
+  }
+  const popS = s => tone(sfx, at_(s), 420, .12, 'sine', .25, 900);
+  const whoosh = s => noise(sfx, at_(s - .3), .6, 300, .35, 'bandpass', 2600);
+  [5, 13, 21, 29, 33.6, 38, 46, 47.7, 49.3, 50.9, 53, 55.9].forEach(whoosh);
+  [.2, .9, 1.35, 1.8, 2.25, 2.7, 5.4, 13.4, 21.4, 25.5, 29.4, 33.9, 38.5, 46.1, 47.8, 49.5, 51.2, 53.3,
+    said(1, .45) + .8, said(1, .45) + 1.2, said(2, .55), said(2, .76), said(3, .7), said(3, .87), said(4, .24), said(4, .76), said(5, .72), said(7, .22), said(7, .72)].forEach(popS);
+  // footsteps on each planted foot of the Australopithecus walk
+  for (let i = 1; i <= 5; i++) { const k = i * SPECIES.australo.stride / 2 / (SPECIES.australo.stride * 2.55) * .9; noise(sfx, at_(13 + Math.min(k, .95) * 3.6), .12, 220, .45, 'lowpass'); }
+  HITS.forEach(h => { noise(sfx, at_(h), .09, 3200, .8); tone(sfx, at_(h), 1900, .1, 'square', .12, 900); });
+  tone(sfx, at_(25.15), 2400, .25, 'sine', .18, 2100);
+  for (let s = 33.7; s < 37.8; s += .07 + ((s * 7.31) % 1) * .2) noise(sfx, at_(s), .03, 1500 + ((s * 13.7) % 1) * 2500, .22);
+  noise(sfx, at_(33.7), 4.2, 420, .16, 'lowpass');
+  noise(sfx, at_(50.9), 2.2, 180, .55, 'lowpass', 900);
+  tone(sfx, at_(55), 260, .25, 'sine', .25, 90);
+  [0, 1, 2, 3].forEach(i => tone(sfx, at_(said(7, .72) + i * .08), hz(72 + i * 4), .4, 'sine', .14));
+  clips.forEach((b, i) => {
+    if (!b) return;
+    const s = ac.createBufferSource(); s.buffer = b; s.connect(out); s.start(at_(SCENE[i] + .35));
+  });
+}
+
+/* ================= player, recorder ================= */
+const $ = id => document.getElementById(id);
+let playing = false, recorder = null, raf = 0;
+async function stop() {
+  playing = false; cancelAnimationFrame(raf);
+  if (recorder) { recorder.onstop = null; if (recorder.state !== 'inactive') recorder.stop(); recorder = null; }
+  if (ac) { await ac.close(); ac = null; }
+}
+async function start(record) {
+  await stop();
+  ac = new AudioContext();
+  await ac.resume();
+  noiseBuf = ac.createBuffer(1, ac.sampleRate, ac.sampleRate);
+  const n = noiseBuf.getChannelData(0); for (let i = 0; i < n.length; i++) n[i] = Math.random() * 2 - 1;
+  out = ac.createDynamicsCompressor();
+  out.connect(ac.destination);
+  streamDest = ac.createMediaStreamDestination(); out.connect(streamDest);
+  render(0);
+  t0 = ac.currentTime + .15;
+  score();
+  if (record) {
+    const type = ['video/mp4;codecs=avc1.640028,mp4a.40.2', 'video/mp4;codecs=avc1,mp4a.40.2', 'video/mp4', 'video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm'].find(m => MediaRecorder.isTypeSupported(m));
+    const stream = new MediaStream([...cv.captureStream(30).getVideoTracks(), ...streamDest.stream.getAudioTracks()]);
+    const chunks = [];
+    recorder = new MediaRecorder(stream, { mimeType: type, videoBitsPerSecond: 10e6 });
+    recorder.ondataavailable = e => e.data.size && chunks.push(e.data);
+    recorder.onstop = () => {
+      const ext = type.startsWith('video/mp4') ? 'mp4' : 'webm';
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(new Blob(chunks, { type })); a.download = `how-we-became-human.${ext}`; a.click();
+      $('status').textContent = `Saved as ${ext.toUpperCase()}`; recorder = null;
+    };
+    recorder.start(500);
+    $('status').textContent = 'Recording… keep this tab visible (60 s)';
+  } else $('status').textContent = clips.length ? 'Playing' : 'Playing without voice';
+  playing = true;
+  const loop = () => {
+    if (!playing) return;
+    const t = ac.currentTime - t0;
+    render(t);
+    if (t >= 60.2) {
+      playing = false;
+      if (recorder) recorder.stop();
+      else $('status').textContent = 'The end';
+      return;
+    }
+    raf = requestAnimationFrame(loop);
+  };
+  loop();
+}
+$('play').onclick = () => start(false);
+$('restart').onclick = () => start(false);
+$('dl').onclick = () => start(true);
+
+/* ================= loading ================= */
+let BG;
+async function loadVoice() {
+  const { KokoroTTS } = await import('https://cdn.jsdelivr.net/npm/kokoro-js@1.2.1/+esm');
+  const tts = await KokoroTTS.from_pretrained('onnx-community/Kokoro-82M-v1.0-ONNX', {
+    dtype: 'q8', device: 'wasm',
+    progress_callback: p => {
+      if (p.status === 'progress' && /onnx$/.test(p.file || '')) {
+        $('fill').style.width = p.progress * .5 + '%';
+        $('status').textContent = `Downloading voice model ${Math.round(p.progress)}%`;
+      }
+    }
+  });
+  const maker = new OfflineAudioContext(1, 1, 24000);
+  for (let i = 0; i < LINES.length; i++) {
+    $('status').textContent = `Recording narration ${i + 1} of ${LINES.length}`;
+    const room = SCENE[i + 1] - SCENE[i] - .5;
+    await new Promise(r => setTimeout(r, 40));   // let the loading bar repaint
+    let a = await tts.generate(LINES[i], { voice: 'am_michael' });
+    let len = a.audio.length / a.sampling_rate;
+    if (len > room) {
+      a = await tts.generate(LINES[i], { voice: 'am_michael', speed: Math.min(1.4, len / room * 1.03) });
+      len = a.audio.length / a.sampling_rate;
+    }
+    const buf = maker.createBuffer(1, a.audio.length, a.sampling_rate);
+    buf.getChannelData(0).set(a.audio);
+    clips[i] = buf; DUR[i] = Math.min(len, room + .1);
+    $('fill').style.width = 50 + (i + 1) / LINES.length * 50 + '%';
+  }
+}
+async function init() {
+  try { await Promise.race([document.fonts.load('40px "Patrick Hand"'), new Promise(r => setTimeout(r, 3000))]); } catch (e) {}
+  makePaper();
+  BG = { meadow: meadow('rocks'), fence: meadow('fence'), map: mapBg() };
+  [.95, 1.2, .72].forEach(s => clouds.push(offscreen(400, 260, () => cloud(200, 130, s))));
+  render(3.8);
+  try {
+    await loadVoice();
+    $('status').textContent = 'Ready. Press Play!';
+  } catch (err) {
+    console.error(err);
+    clips.length = 0;
+    $('status').textContent = 'Voice failed to load (check connection). You can still play.';
+  }
+  $('fill').style.width = '100%';
+  for (const id of ['play', 'restart', 'dl']) $(id).disabled = false;
+  render(3.8);
+}
+init();
+</script>
+</body>
+</html>
